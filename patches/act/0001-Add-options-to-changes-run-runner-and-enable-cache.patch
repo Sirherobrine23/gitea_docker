@@ -42,7 +42,7 @@ index 35bb7da..90bba9c 100644
  			Logger:         logging.Default().With("module", "cache_request"),
  		})
 diff --git a/internal/app/cmd/cmd.go b/internal/app/cmd/cmd.go
-index e6fadd9..5f54d91 100644
+index 800c5ce..62c8ddb 100644
 --- a/internal/app/cmd/cmd.go
 +++ b/internal/app/cmd/cmd.go
 @@ -37,6 +37,8 @@ func Execute(ctx context.Context) {
@@ -54,7 +54,7 @@ index e6fadd9..5f54d91 100644
  	registerCmd.Flags().BoolVar(&regArgs.Ephemeral, "ephemeral", false, "Configure the runner to be ephemeral and only ever be able to pick a single job (stricter than --once)")
  	rootCmd.AddCommand(registerCmd)
  
-@@ -50,6 +52,17 @@ func Execute(ctx context.Context) {
+@@ -54,6 +56,17 @@ func Execute(ctx context.Context) {
  	}
  	daemonCmd.Flags().BoolVar(&daemArgs.Once, "once", false, "Run one job then exit")
  	daemonCmd.Flags().StringVar(&daemArgs.Labels, "labels", os.Getenv("GITEA_RUNNER_LABELS"), "Runner labels, comma separated. Overrides the labels of an already registered runner")
@@ -72,7 +72,7 @@ index e6fadd9..5f54d91 100644
  	rootCmd.AddCommand(daemonCmd)
  
  	// ./gitea-runner exec
-@@ -76,6 +89,7 @@ func Execute(ctx context.Context) {
+@@ -83,6 +96,7 @@ func Execute(ctx context.Context) {
  	}
  	cacheCmd.Flags().StringVarP(&cacheArgs.Dir, "dir", "d", "", "Cache directory")
  	cacheCmd.Flags().StringVarP(&cacheArgs.Host, "host", "s", "", "Host of the cache server")
@@ -81,7 +81,7 @@ index e6fadd9..5f54d91 100644
  	rootCmd.AddCommand(cacheCmd)
  
 diff --git a/internal/app/cmd/daemon.go b/internal/app/cmd/daemon.go
-index 163c81f..b29345d 100644
+index 7c5ab58..b1bc32c 100644
 --- a/internal/app/cmd/daemon.go
 +++ b/internal/app/cmd/daemon.go
 @@ -44,6 +44,31 @@ func runDaemon(ctx context.Context, daemArgs *daemonArgs, configFile *string) fu
@@ -116,7 +116,7 @@ index 163c81f..b29345d 100644
  		initLogging(cfg)
  		logging.Info("Starting runner daemon")
  
-@@ -288,8 +313,9 @@ func removeEphemeralRegistration(reg *config.Registration, file string) {
+@@ -241,8 +266,9 @@ func removeEphemeralRegistration(reg *config.Registration, file string) {
  }
  
  type daemonArgs struct {
@@ -129,10 +129,24 @@ index 163c81f..b29345d 100644
  
  // resolveLabels picks the labels to run with: --labels/GITEA_RUNNER_LABELS > config > .runner.
 diff --git a/internal/app/cmd/register.go b/internal/app/cmd/register.go
-index b11d58b..8f72399 100644
+index dab62aa..301569b 100644
 --- a/internal/app/cmd/register.go
 +++ b/internal/app/cmd/register.go
-@@ -63,13 +63,15 @@ func runRegister(ctx context.Context, regArgs *registerArgs, configFile *string)
+@@ -59,6 +59,13 @@ func runRegister(ctx context.Context, regArgs *registerArgs, configFile *string)
+ 			if !regArgs.NoInteractive {
+ 				logging.Infof("Registering runner, name=%s, instance=%s, labels=%v.", reg.Name, reg.Address, reg.Labels)
+ 			}
++			// An explicit cache server flag overrides the cache configuration.
++			if regArgs.CacheServer != "" {
++				cfg.Cache.Enabled = new(true)
++				cfg.Cache.ExternalServer = regArgs.CacheServer
++				cfg.Cache.ExternalSecret = regArgs.CacheServerToken
++			}
++
+ 			if err := doRegister(ctx, cfg, reg, parsed); err != nil {
+ 				return fmt.Errorf("failed to register runner: %w", err)
+ 			}
+@@ -82,13 +89,15 @@ func runRegister(ctx context.Context, regArgs *registerArgs, configFile *string)
  
  // registerArgs represents the arguments for register command
  type registerArgs struct {
@@ -154,19 +168,4 @@ index b11d58b..8f72399 100644
 +	CacheServerToken string
  }
  
- type registerStage int8
-@@ -318,6 +320,14 @@ func registerNoInteractive(ctx context.Context, configFile string, regArgs *regi
- 		logging.WithError(err).Errorf("Invalid input, please re-run act command.")
- 		return err
- 	}
-+
-+	// An explicit cache server flag overrides the cache configuration.
-+	if regArgs.CacheServer != "" {
-+		cfg.Cache.Enabled = new(true)
-+		cfg.Cache.ExternalServer = regArgs.CacheServer
-+		cfg.Cache.ExternalSecret = regArgs.CacheServerToken
-+	}
-+
- 	if err := doRegister(ctx, cfg, inputs); err != nil {
- 		return fmt.Errorf("failed to register runner: %w", err)
- 	}
+ const registerTokenEnvVar = "GITEA_RUNNER_REGISTRATION_TOKEN"

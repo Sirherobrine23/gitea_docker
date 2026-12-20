@@ -34,8 +34,8 @@ Signed-off-by: Matheus Sampaio Queiroga <srherobrine20@gmail.com>
 diff --git a/go.mod b/go.mod
 --- a/go.mod
 +++ b/go.mod
-@@ -104,2 +104,3 @@
- 	mvdan.cc/xurls/v2 v2.6.0
+@@ -101,2 +101,3 @@
+ 	mvdan.cc/xurls/v2 v2.7.0
 +	sirherobrine23.com.br/Sirherobrine23/whois v0.1.0
  	xorm.io/builder v0.3.13
 diff --git a/go.sum b/go.sum

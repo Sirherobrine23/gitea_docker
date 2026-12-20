@@ -57,7 +57,7 @@ diff --git a/templates/repo/issue/view_content/pull_merge_box.tmpl b/templates/r
  <div class="timeline-item comment pull-merge-box"
  	data-global-init="initRepoPullMergeBox"
 +	data-pull-link="{{$issue.Link}}"
- 	{{if $queued}}data-pull-merge-queued{{end}}
+ 	data-pull-merge-schedule="{{if $queued}}queued{{else if $mergeBoxData.AutoMerge}}auto-merge{{end}}"
  	{{if $mergeBoxData.ReloadingInterval}}
  		data-pull-merge-box-reloading-interval="{{$mergeBoxData.ReloadingInterval}}"
 -		data-pull-link="{{$issue.Link}}"
@@ -159,7 +159,7 @@ diff --git a/web_src/js/features/repo-issue-pull.ts b/web_src/js/features/repo-i
 -    if (this.isBusy()) return;
 +    if (!this.el.isConnected || this.isBusy()) return;
      const newEl = createElementFromHTML(respText);
-     if (this.el.hasAttribute('data-pull-merge-queued') !== newEl.hasAttribute('data-pull-merge-queued')) {
+     if (this.el.getAttribute('data-pull-merge-schedule') !== newEl.getAttribute('data-pull-merge-schedule')) {
        if (!shouldTriggerAreYouSure()) window.location.reload(); // with unsaved edits, retry on the next poll
 -- 
 2.55.0
