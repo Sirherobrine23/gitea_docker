@@ -69,7 +69,7 @@ ARG TARGETOS
 ARG TARGETARCH
 ARG TARGETVARIANT
 ARG RUNNER_VERSION
-RUN --mount=type=cache,target=/root/.cache/go-build \
+RUN --mount=type=cache,id=go-build,target=/root/.cache/go-build,sharing=locked \
   --mount=type=cache,target=/go/pkg/mod \
   GOOS="$TARGETOS" \
   GOARCH="$TARGETARCH" \
@@ -115,7 +115,7 @@ ARG TARGETARCH
 ARG TARGETVARIANT
 ARG GITEA_VERSION
 ARG GITEA_TAGS
-RUN --mount=type=cache,target=/root/.cache/go-build \
+RUN --mount=type=cache,id=go-build,target=/root/.cache/go-build,sharing=locked \
   --mount=type=cache,target=/go/pkg/mod \
   TAGS="bindata timetzdata $GITEA_TAGS" \
   GOOS=$TARGETOS \
