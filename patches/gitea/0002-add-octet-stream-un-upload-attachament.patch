@@ -1,7 +1,7 @@
-From fea535e9234a56b924d9837251b77c7102eb343f Mon Sep 17 00:00:00 2001
+From eb2f1391e43a7058648041522d01e4e63b64c6c1 Mon Sep 17 00:00:00 2001
 From: Matheus Sampaio Queiroga <srherobrine20@gmail.com>
 Date: Tue, 30 Jun 2026 15:57:58 -0300
-Subject: [PATCH 2/9] add octet stream un upload attachament
+Subject: [PATCH] add octet stream un upload attachament
 
 Signed-off-by: Matheus Sampaio Queiroga <srherobrine20@gmail.com>
 ---
@@ -9,10 +9,10 @@ Signed-off-by: Matheus Sampaio Queiroga <srherobrine20@gmail.com>
  1 file changed, 7 insertions(+), 2 deletions(-)
 
 diff --git a/routers/api/v1/repo/release_attachment.go b/routers/api/v1/repo/release_attachment.go
-index 4a1a1f48cd..2678c206ab 100644
+index 6b82ea569f..aa64d5d043 100644
 --- a/routers/api/v1/repo/release_attachment.go
 +++ b/routers/api/v1/repo/release_attachment.go
-@@ -218,7 +218,9 @@ func CreateReleaseAttachment(ctx *context.APIContext) {
+@@ -217,7 +217,9 @@ func CreateReleaseAttachment(ctx *context.APIContext) {
  	// Get uploaded file from request
  	var filename string
  	var uploaderFile *attachment_service.UploaderFile
@@ -23,7 +23,7 @@ index 4a1a1f48cd..2678c206ab 100644
  		file, header, err := ctx.Req.FormFile("attachment")
  		if err != nil {
  			ctx.APIErrorInternal(err)
-@@ -231,7 +233,10 @@ func CreateReleaseAttachment(ctx *context.APIContext) {
+@@ -230,7 +232,10 @@ func CreateReleaseAttachment(ctx *context.APIContext) {
  			filename = name
  		}
  		uploaderFile = attachment_service.NewLimitedUploaderKnownSize(file, header.Size)
@@ -36,5 +36,5 @@ index 4a1a1f48cd..2678c206ab 100644
  		uploaderFile = attachment_service.NewLimitedUploaderMaxBytesReader(ctx.Req.Body, ctx.Resp)
  	}
 -- 
-2.55.0
+2.56.1
 

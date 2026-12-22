@@ -1,12 +1,22 @@
+From f1883bae6cd39c24631ee953101898e3a17e269f Mon Sep 17 00:00:00 2001
+From: Matheus Sampaio Queiroga <srherobrine20@gmail.com>
+Date: Mon, 21 Dec 2026 20:49:58 -0300
 Subject: [PATCH] fix: track shared reaction counts in live updates
 
 Keep reaction counts in the resume state after the shared reaction template
 migration. Ignore picker choices, which may move outside the timeline when
 Tippy opens, and keep the browser and server state encodings aligned.
 
+Signed-off-by: Matheus Sampaio Queiroga <srherobrine20@gmail.com>
 ---
+ routers/web/repo/issue_live.go         |  3 +++
+ routers/web/repo/issue_live_test.go    | 22 ++++++++++++++++++++++
+ templates/shared/reactions.tmpl        |  2 +-
+ web_src/js/features/repo-issue-live.ts | 13 +++++++------
+ 4 files changed, 33 insertions(+), 7 deletions(-)
+
 diff --git a/routers/web/repo/issue_live.go b/routers/web/repo/issue_live.go
-index 3e37e2f..23aff12 100644
+index 3376ce40e9..bb7f209282 100644
 --- a/routers/web/repo/issue_live.go
 +++ b/routers/web/repo/issue_live.go
 @@ -249,6 +249,9 @@ func issueLiveReactionState(node *nethtml.Node) string {
@@ -20,7 +30,7 @@ index 3e37e2f..23aff12 100644
  				count := ""
  				if countNode := issueLiveFindDescendantByClass(current, "reaction-count"); countNode != nil {
 diff --git a/routers/web/repo/issue_live_test.go b/routers/web/repo/issue_live_test.go
-index 2479421..d2ef8af 100644
+index 2479421f99..d2ef8aff65 100644
 --- a/routers/web/repo/issue_live_test.go
 +++ b/routers/web/repo/issue_live_test.go
 @@ -4,6 +4,7 @@
@@ -57,7 +67,7 @@ index 2479421..d2ef8af 100644
 +	assert.Equal(t, "upsert", operations[0].Action)
 +}
 diff --git a/templates/shared/reactions.tmpl b/templates/shared/reactions.tmpl
-index b716be2..429d958 100644
+index a410bb8ece..e45db951ed 100644
 --- a/templates/shared/reactions.tmpl
 +++ b/templates/shared/reactions.tmpl
 @@ -21,7 +21,7 @@
@@ -70,7 +80,7 @@ index b716be2..429d958 100644
  {{end}}
  </div>
 diff --git a/web_src/js/features/repo-issue-live.ts b/web_src/js/features/repo-issue-live.ts
-index 3645bb0..e0fdbc5 100644
+index 3645bb04b9..e0fdbc5872 100644
 --- a/web_src/js/features/repo-issue-live.ts
 +++ b/web_src/js/features/repo-issue-live.ts
 @@ -112,12 +112,13 @@ function currentTimelineEntries(commentList: HTMLElement, timelineEnd: HTMLEleme
@@ -93,3 +103,6 @@ index 3645bb0..e0fdbc5 100644
    parts.sort();
    return parts.join('|');
  }
+-- 
+2.56.1
+

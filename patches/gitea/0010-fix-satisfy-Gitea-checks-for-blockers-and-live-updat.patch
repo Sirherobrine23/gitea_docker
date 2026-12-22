@@ -1,15 +1,24 @@
+From 095ee06256b7cf076ecaabda0a78aba04cc4451b Mon Sep 17 00:00:00 2001
+From: Matheus Sampaio Queiroga <srherobrine20@gmail.com>
+Date: Mon, 21 Dec 2026 20:49:58 -0300
 Subject: [PATCH] fix: satisfy Gitea checks for blockers and live updates
 
 Handle configuration mapping and WebSocket close errors, use the project
 JSON module, and remove a redundant empty response write.
 
 Assisted-by: Codex:GPT-6
+Signed-off-by: Matheus Sampaio Queiroga <srherobrine20@gmail.com>
 ---
+ cmd/web.go                     |  1 -
+ modules/setting/blockers.go    | 10 ++++++----
+ routers/web/repo/issue_live.go | 16 ++++++++--------
+ 3 files changed, 14 insertions(+), 13 deletions(-)
+
 diff --git a/cmd/web.go b/cmd/web.go
-index c89e1f8..70d91fc 100644
+index 60c969d001..daa3a7c171 100644
 --- a/cmd/web.go
 +++ b/cmd/web.go
-@@ -353,7 +353,6 @@ func listen(m http.Handler, handleRedirector bool) error {
+@@ -349,7 +349,6 @@ func listen(m http.Handler, handleRedirector bool) error {
  	m = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
  		if setting.IsBlock(r) {
  			w.WriteHeader(http.StatusBadRequest)
@@ -18,7 +27,7 @@ index c89e1f8..70d91fc 100644
  		}
  
 diff --git a/modules/setting/blockers.go b/modules/setting/blockers.go
-index fc0d3d6..b553428 100644
+index fc0d3d6f5b..b55342887a 100644
 --- a/modules/setting/blockers.go
 +++ b/modules/setting/blockers.go
 @@ -5,7 +5,6 @@ package setting
@@ -67,7 +76,7 @@ index fc0d3d6..b553428 100644
  
  	if sec.HasKey("CONFIG_FILE") {
 diff --git a/routers/web/repo/issue_live.go b/routers/web/repo/issue_live.go
-index 4b7833b..9966d70 100644
+index 5429a1f2a0..3376ce40e9 100644
 --- a/routers/web/repo/issue_live.go
 +++ b/routers/web/repo/issue_live.go
 @@ -7,9 +7,9 @@ import (
@@ -89,7 +98,7 @@ index 4b7833b..9966d70 100644
  	"gitea.dev/modules/log"
  	"gitea.dev/modules/reqctx"
  	"gitea.dev/modules/setting"
-@@ -176,12 +177,7 @@ func issueLiveNodeAttribute(node *nethtml.Node, name string) string {
+@@ -177,12 +178,7 @@ func issueLiveNodeAttribute(node *nethtml.Node, name string) string {
  }
  
  func issueLiveNodeHasClass(node *nethtml.Node, className string) bool {
@@ -103,7 +112,7 @@ index 4b7833b..9966d70 100644
  }
  
  func issueLiveIsCommentKey(value string) bool {
-@@ -577,7 +573,11 @@ func IssueLive(ctx *context.Context) {
+@@ -578,7 +574,11 @@ func IssueLive(ctx *context.Context) {
  		log.Warn("Unable to accept issue live WebSocket: %v", err)
  		return
  	}
@@ -116,3 +125,6 @@ index 4b7833b..9966d70 100644
  	conn.SetReadLimit(issueLiveReadLimit)
  
  	clientStateList, initialized, err := issueLiveReadResume(connectionCtx, conn)
+-- 
+2.56.1
+

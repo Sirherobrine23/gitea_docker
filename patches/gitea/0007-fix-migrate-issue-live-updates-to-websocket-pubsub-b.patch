@@ -1,7 +1,7 @@
-From f41db300027207df0dd093a67eac2b8946540a17 Mon Sep 17 00:00:00 2001
+From fb0b747e94e487f5e0134446d99b42993a343f30 Mon Sep 17 00:00:00 2001
 From: Matheus Sampaio Queiroga <srherobrine20@gmail.com>
 Date: Mon, 27 Jul 2026 14:49:24 +0000
-Subject: [PATCH 7/9] fix: migrate issue live updates to websocket pubsub base
+Subject: [PATCH] fix: migrate issue live updates to websocket pubsub base
 
 Use the pub/sub broker introduced by the WebSocket notification subsystem for issue timeline invalidations, keep the permission-aware issue WebSocket endpoint explicit, and render the issue description before generating snapshots so the first timeline entry is not replaced by empty content.
 
@@ -11,18 +11,18 @@ Signed-off-by: Matheus Sampaio Queiroga <srherobrine20@gmail.com>
  routers/web/repo/issue_live.go                | 38 +++++++++-----
  routers/web/repo/issue_live_hub.go            | 50 +++---------------
  routers/web/repo/issue_live_test.go           | 51 +++++++++++++++++++
- routers/web/repo/issue_view.go                | 23 ++++++---
+ routers/web/repo/issue_view.go                | 21 +++++---
  web_src/js/features/repo-issue-live.ts        |  2 +-
  ...edworker.ts => issue-live.sharedworker.ts} |  0
  web_src/js/modules/issue-live-worker.ts       |  2 +-
- 8 files changed, 101 insertions(+), 70 deletions(-)
+ 8 files changed, 100 insertions(+), 69 deletions(-)
  rename web_src/js/{websocket.sharedworker.ts => issue-live.sharedworker.ts} (100%)
 
 diff --git a/routers/web/repo/issue_content_history.go b/routers/web/repo/issue_content_history.go
-index e32e7d90f3..08c27fdee3 100644
+index 755c49f1d4..de26c972e0 100644
 --- a/routers/web/repo/issue_content_history.go
 +++ b/routers/web/repo/issue_content_history.go
-@@ -22,11 +22,6 @@ import (
+@@ -21,11 +21,6 @@ import (
  
  // GetContentHistoryOverview get overview
  func GetContentHistoryOverview(ctx *context.Context) {
@@ -35,7 +35,7 @@ index e32e7d90f3..08c27fdee3 100644
  	if ctx.Written() {
  		return
 diff --git a/routers/web/repo/issue_live.go b/routers/web/repo/issue_live.go
-index 65c9538929..b702a483d9 100644
+index fd77a66d96..76aa0c71bd 100644
 --- a/routers/web/repo/issue_live.go
 +++ b/routers/web/repo/issue_live.go
 @@ -10,7 +10,6 @@ import (
@@ -71,7 +71,7 @@ index 65c9538929..b702a483d9 100644
  
  	ctx.Data["Issue"] = issue
  	ctx.Data["IsAttachmentEnabled"] = setting.Attachment.Enabled
-@@ -549,9 +549,9 @@ func IssueLive(ctx *context.Context) {
+@@ -550,9 +550,9 @@ func IssueLive(ctx *context.Context) {
  	liveCtx.Base = &liveBase
  	ctx = &liveCtx
  
@@ -83,7 +83,7 @@ index 65c9538929..b702a483d9 100644
  
  	initialHTML, err := prepareIssueLiveSnapshot(ctx)
  	if err != nil {
-@@ -629,7 +629,7 @@ func IssueLive(ctx *context.Context) {
+@@ -630,7 +630,7 @@ func IssueLive(ctx *context.Context) {
  		}
  	}
  
@@ -92,7 +92,7 @@ index 65c9538929..b702a483d9 100644
  
  	refreshTicker := time.NewTicker(issueLiveSafetyRefreshInterval)
  	defer refreshTicker.Stop()
-@@ -660,11 +660,25 @@ func IssueLive(ctx *context.Context) {
+@@ -661,11 +661,25 @@ func IssueLive(ctx *context.Context) {
  		case <-connectionCtx.Done():
  			return
  		case <-refreshTicker.C:
@@ -261,10 +261,10 @@ index 602c243104..2479421f99 100644
  	entries, err := issueLiveParseSnapshot(`
  <div data-issue-live-snapshot>
 diff --git a/routers/web/repo/issue_view.go b/routers/web/repo/issue_view.go
-index 7e948e8930..c0009a40b9 100644
+index 4e05d25549..dedb6ff2e6 100644
 --- a/routers/web/repo/issue_view.go
 +++ b/routers/web/repo/issue_view.go
-@@ -1075,18 +1075,25 @@ func (prInfo *pullRequestViewInfo) prepareMergeBoxProtectedRules(ctx *context.Co
+@@ -1042,18 +1042,25 @@ func (prInfo *pullRequestViewInfo) prepareMergeBoxProtectedRules(ctx *context.Co
  	data.ReviewSection = review
  }
  
@@ -280,14 +280,12 @@ index 7e948e8930..c0009a40b9 100644
 -		ctx.ServerErrorAuto(err)
 -		return
 +		return fmt.Errorf("render issue content: %w", err)
- 	}
--	if issue.ShowRole, err = roleDescriptor(ctx, issue.Repo, issue.Poster, nil, issue, issue.HasOriginalAuthor()); err != nil {
--		ctx.ServerErrorAuto(err)
--		return
++	}
 +	showRole, err := roleDescriptor(ctx, issue.Repo, issue.Poster, nil, issue, issue.HasOriginalAuthor())
 +	if err != nil {
 +		return fmt.Errorf("resolve issue poster role: %w", err)
-+	}
+ 	}
+-	if issue.ShowRole, err = roleDescriptor(ctx, issue.Repo, issue.Poster, nil, issue, issue.HasOriginalAuthor()); err != nil {
 +	issue.RenderedContent = renderedContent
 +	issue.ShowRole = showRole
 +	return nil
@@ -295,7 +293,8 @@ index 7e948e8930..c0009a40b9 100644
 +
 +func prepareIssueViewContent(ctx *context.Context, issue *issues_model.Issue) {
 +	if err := prepareIssueViewContentData(ctx, issue); err != nil {
-+		ctx.ServerErrorAuto(err)
+ 		ctx.ServerErrorAuto(err)
+-		return
  	}
  }
 diff --git a/web_src/js/features/repo-issue-live.ts b/web_src/js/features/repo-issue-live.ts
@@ -329,5 +328,5 @@ index d9dca36975..2d9892142f 100644
      );
  
 -- 
-2.55.0
+2.56.1
 

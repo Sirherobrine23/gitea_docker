@@ -1,7 +1,7 @@
-From f02ab5f789f58ca23db4c9f2fd58d16d45d765c0 Mon Sep 17 00:00:00 2001
+From 1c1d70c6f6e07826ffae79ac0be0b1c46f0eca41 Mon Sep 17 00:00:00 2001
 From: Matheus Sampaio Queiroga <srherobrine20@gmail.com>
 Date: Tue, 30 Jun 2026 15:57:18 -0300
-Subject: [PATCH 1/9] add load env config
+Subject: [PATCH] add load env config
 
 Signed-off-by: Matheus Sampaio Queiroga <srherobrine20@gmail.com>
 ---
@@ -21,5 +21,5 @@ index 66b2fba461..cc68abf2a5 100644
  
  type AppVersion struct {
 -- 
-2.55.0
+2.56.1
 

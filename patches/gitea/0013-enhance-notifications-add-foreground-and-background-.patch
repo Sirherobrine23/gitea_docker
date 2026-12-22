@@ -1,0 +1,3078 @@
+From 2f3ed756a78d73d8c013a244caf39f4c4cf9b5d4 Mon Sep 17 00:00:00 2001
+From: Matheus Sampaio Queiroga <srherobrine20@gmail.com>
+Date: Mon, 21 Dec 2026 20:44:01 -0300
+Subject: [PATCH] enhance(notifications): add foreground and background web
+ push notifications
+
+Add real-time foreground toast notifications over WebSocket and background Web Push delivery with stdlib RFC 8291/8292 encryption, Service Worker, VAPID key management, database push subscriptions, and user notification device settings.
+
+Assisted-by: Antigravity:Gemini
+Signed-off-by: Matheus Sampaio Queiroga <srherobrine20@gmail.com>
+---
+ custom/conf/app.example.ini                 |   7 +
+ eslint.config.ts                            |   2 +-
+ models/activities/notification.go           |  11 +-
+ models/activities/notification_test.go      |   4 +-
+ models/activities/push_subscription.go      |  93 ++++++
+ models/activities/push_subscription_test.go |  79 +++++
+ models/user/setting_options.go              |   3 +
+ modules/public/service_worker.go            |  83 +++++
+ modules/setting/ui.go                       |  27 +-
+ modules/structs/notifications.go            |  15 +
+ modules/system/item_runtime.go              |   9 +
+ modules/webpush/webpush.go                  | 288 ++++++++++++++++
+ modules/webpush/webpush_test.go             | 208 ++++++++++++
+ options/locale/locale_en-US.json            |  29 ++
+ routers/init.go                             |   2 +
+ routers/web/user/setting/notifications.go   | 133 +++++++-
+ routers/web/web.go                          |   6 +
+ services/notifications/payload.go           | 180 ++++++++++
+ services/notifications/webpush.go           | 352 ++++++++++++++++++++
+ services/notifications/webpush_test.go      | 132 ++++++++
+ services/notify/notifier.go                 |   2 +
+ services/notify/notify.go                   |   8 +
+ services/notify/null.go                     |   2 +
+ services/uinotification/notify.go           |  57 +++-
+ services/user/delete.go                     |   1 +
+ services/websocket/notification.go          |  45 ++-
+ services/websocket/notification_test.go     |  28 ++
+ templates/user/settings/navbar.tmpl         |   2 -
+ templates/user/settings/notifications.tmpl  |  90 +++++
+ tests/integration/user_settings_test.go     |  97 ++++++
+ vite.config.ts                              |   2 +
+ web_src/css/modules/toast.css               |  22 ++
+ web_src/js/features/notification-push.ts    | 198 +++++++++++
+ web_src/js/features/notification.test.ts    |  68 ++++
+ web_src/js/features/notification.ts         |  54 +++
+ web_src/js/index.ts                         |   2 +
+ web_src/js/modules/toast.ts                 |   7 +-
+ web_src/js/notifications-serviceworker.ts   |  74 ++++
+ web_src/js/svg.ts                           |   2 +
+ web_src/js/types.ts                         |  17 +-
+ 40 files changed, 2405 insertions(+), 36 deletions(-)
+ create mode 100644 models/activities/push_subscription.go
+ create mode 100644 models/activities/push_subscription_test.go
+ create mode 100644 modules/public/service_worker.go
+ create mode 100644 modules/webpush/webpush.go
+ create mode 100644 modules/webpush/webpush_test.go
+ create mode 100644 services/notifications/payload.go
+ create mode 100644 services/notifications/webpush.go
+ create mode 100644 services/notifications/webpush_test.go
+ create mode 100644 services/websocket/notification_test.go
+ create mode 100644 web_src/js/features/notification-push.ts
+ create mode 100644 web_src/js/features/notification.test.ts
+ create mode 100644 web_src/js/notifications-serviceworker.ts
+
+diff --git a/custom/conf/app.example.ini b/custom/conf/app.example.ini
+index d33bba14fb..b22e527b93 100644
+--- a/custom/conf/app.example.ini
++++ b/custom/conf/app.example.ini
+@@ -1538,6 +1538,13 @@ LEVEL = Info
+ ;MIN_TIMEOUT = 10s
+ ;MAX_TIMEOUT = 60s
+ ;TIMEOUT_STEP = 10s
++;; Enable Web Push background notifications
++;ENABLE_PUSH_NOTIFICATIONS = true
++;; Optional base64url-encoded VAPID P-256 keys (auto-generated and stored encrypted when empty)
++;VAPID_PUBLIC_KEY =
++;VAPID_PRIVATE_KEY =
++;; Optional mailto: or https:// contact identifier for VAPID
++;VAPID_SUBJECT =
+ 
+ ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+ ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+diff --git a/eslint.config.ts b/eslint.config.ts
+index fbe1966562..c603a78dba 100644
+--- a/eslint.config.ts
++++ b/eslint.config.ts
+@@ -1256,7 +1256,7 @@ export default defineConfig([
+     },
+   },
+   {
+-    files: ['**/*.worker.*', '**/*.sharedworker.*'],
++    files: ['**/*.worker.*', '**/*.sharedworker.*', '**/*-serviceworker.*'],
+     rules: {
+       'no-restricted-globals': [2, 'window', ...restrictedGlobals],
+     },
+diff --git a/models/activities/notification.go b/models/activities/notification.go
+index 19e9891769..6f6c0f6c27 100644
+--- a/models/activities/notification.go
++++ b/models/activities/notification.go
+@@ -116,8 +116,9 @@ func init() {
+ }
+ 
+ // CreateRepoTransferNotification creates a notification for the user a repository was transferred to
+-func CreateRepoTransferNotification(ctx context.Context, doer, newOwner *user_model.User, repo *repo_model.Repository) error {
+-	return db.WithTx(ctx, func(ctx context.Context) error {
++func CreateRepoTransferNotification(ctx context.Context, doer, newOwner *user_model.User, repo *repo_model.Repository) ([]int64, error) {
++	var notifiedIDs []int64
++	err := db.WithTx(ctx, func(ctx context.Context) error {
+ 		var notify []*Notification
+ 
+ 		if newOwner.IsOrganization() {
+@@ -126,6 +127,7 @@ func CreateRepoTransferNotification(ctx context.Context, doer, newOwner *user_mo
+ 				return err
+ 			}
+ 			for userID := range users {
++				notifiedIDs = append(notifiedIDs, userID)
+ 				notify = append(notify, &Notification{
+ 					UserID:    userID,
+ 					RepoID:    repo.ID,
+@@ -135,6 +137,7 @@ func CreateRepoTransferNotification(ctx context.Context, doer, newOwner *user_mo
+ 				})
+ 			}
+ 		} else {
++			notifiedIDs = []int64{newOwner.ID}
+ 			notify = []*Notification{{
+ 				UserID:    newOwner.ID,
+ 				RepoID:    repo.ID,
+@@ -146,6 +149,10 @@ func CreateRepoTransferNotification(ctx context.Context, doer, newOwner *user_mo
+ 
+ 		return db.Insert(ctx, notify)
+ 	})
++	if err != nil {
++		return nil, err
++	}
++	return notifiedIDs, nil
+ }
+ 
+ func createIssueNotification(ctx context.Context, userID int64, issue *issues_model.Issue, commentID, updatedByID int64) error {
+diff --git a/models/activities/notification_test.go b/models/activities/notification_test.go
+index a4d8175103..3bad6996ac 100644
+--- a/models/activities/notification_test.go
++++ b/models/activities/notification_test.go
+@@ -86,7 +86,9 @@ func TestCreateRepoTransferNotificationForBots(t *testing.T) {
+ 	require.NoError(t, user_model.UpdateUserCols(t.Context(), bot, "type"))
+ 
+ 	for repoID, newOwner := range map[int64]*user_model.User{1: bot, 3: {ID: 3, Type: user_model.UserTypeOrganization}} {
+-		require.NoError(t, activities_model.CreateRepoTransferNotification(t.Context(), &user_model.User{ID: 1}, newOwner, &repo_model.Repository{ID: repoID}))
++		notifiedIDs, err := activities_model.CreateRepoTransferNotification(t.Context(), &user_model.User{ID: 1}, newOwner, &repo_model.Repository{ID: repoID})
++		require.NoError(t, err)
++		assert.Contains(t, notifiedIDs, bot.ID)
+ 		unittest.AssertExistsAndLoadBean(t, &activities_model.Notification{UserID: bot.ID, RepoID: repoID, Source: activities_model.NotificationSourceRepository})
+ 	}
+ }
+diff --git a/models/activities/push_subscription.go b/models/activities/push_subscription.go
+new file mode 100644
+index 0000000000..c4d960361c
+--- /dev/null
++++ b/models/activities/push_subscription.go
+@@ -0,0 +1,93 @@
++// Copyright 2026 The Gitea Authors. All rights reserved.
++// SPDX-License-Identifier: MIT
++
++package activities
++
++import (
++	"context"
++	"crypto/sha256"
++	"encoding/hex"
++	"fmt"
++
++	"gitea.dev/models/db"
++	"gitea.dev/modules/timeutil"
++)
++
++// PushSubscription stores a user's browser Web Push subscription.
++type PushSubscription struct {
++	ID           int64              `xorm:"pk autoincr"`
++	UserID       int64              `xorm:"INDEX NOT NULL"`
++	EndpointHash string             `xorm:"VARCHAR(64) UNIQUE NOT NULL"`
++	Endpoint     string             `xorm:"TEXT NOT NULL"`
++	P256dh       string             `xorm:"VARCHAR(255) NOT NULL"`
++	Auth         string             `xorm:"VARCHAR(255) NOT NULL"`
++	DeviceName   string             `xorm:"VARCHAR(255) NOT NULL DEFAULT ''"`
++	UserAgent    string             `xorm:"VARCHAR(512) NOT NULL DEFAULT ''"`
++	CreatedUnix  timeutil.TimeStamp `xorm:"created NOT NULL"`
++	UpdatedUnix  timeutil.TimeStamp `xorm:"updated NOT NULL"`
++}
++
++func init() {
++	db.RegisterModel(new(PushSubscription))
++}
++
++func HashPushEndpoint(endpoint string) string {
++	sum := sha256.Sum256([]byte(endpoint))
++	return hex.EncodeToString(sum[:])
++}
++
++// UpsertPushSubscription inserts a subscription or reassigns an existing endpoint
++// so shared-browser account switches never leak notifications to a prior user.
++func UpsertPushSubscription(ctx context.Context, sub *PushSubscription) (*PushSubscription, error) {
++	sub.EndpointHash = HashPushEndpoint(sub.Endpoint)
++	err := db.WithTx(ctx, func(ctx context.Context) error {
++		e := db.GetEngine(ctx)
++		existing := new(PushSubscription)
++		has, err := e.Where("endpoint_hash = ?", sub.EndpointHash).Get(existing)
++		if err != nil {
++			return fmt.Errorf("UpsertPushSubscription: %w", err)
++		}
++		if has {
++			existing.UserID = sub.UserID
++			existing.Endpoint = sub.Endpoint
++			existing.P256dh = sub.P256dh
++			existing.Auth = sub.Auth
++			existing.DeviceName = sub.DeviceName
++			existing.UserAgent = sub.UserAgent
++			if _, err := e.ID(existing.ID).Cols("user_id", "endpoint", "p256dh", "auth", "device_name", "user_agent").Update(existing); err != nil {
++				return fmt.Errorf("UpsertPushSubscription: %w", err)
++			}
++			*sub = *existing
++			return nil
++		}
++		if err := db.Insert(ctx, sub); err != nil {
++			return fmt.Errorf("UpsertPushSubscription: %w", err)
++		}
++		return nil
++	})
++	if err != nil {
++		return nil, err
++	}
++	return sub, nil
++}
++
++func ListPushSubscriptionsByUser(ctx context.Context, userID int64) ([]*PushSubscription, error) {
++	var subs []*PushSubscription
++	err := db.GetEngine(ctx).Where("user_id = ?", userID).OrderBy("id DESC").Find(&subs)
++	return subs, err
++}
++
++func DeletePushSubscriptionByID(ctx context.Context, id, userID int64) (bool, error) {
++	affected, err := db.GetEngine(ctx).Where("id = ? AND user_id = ?", id, userID).Delete(new(PushSubscription))
++	return affected > 0, err
++}
++
++func DeletePushSubscriptionByEndpoint(ctx context.Context, userID int64, endpoint string) (bool, error) {
++	affected, err := db.GetEngine(ctx).Where("user_id = ? AND endpoint_hash = ?", userID, HashPushEndpoint(endpoint)).Delete(new(PushSubscription))
++	return affected > 0, err
++}
++
++func DeletePushSubscriptionByEndpointHash(ctx context.Context, endpointHash string) error {
++	_, err := db.GetEngine(ctx).Where("endpoint_hash = ?", endpointHash).Delete(new(PushSubscription))
++	return err
++}
+diff --git a/models/activities/push_subscription_test.go b/models/activities/push_subscription_test.go
+new file mode 100644
+index 0000000000..626c650094
+--- /dev/null
++++ b/models/activities/push_subscription_test.go
+@@ -0,0 +1,79 @@
++// Copyright 2026 The Gitea Authors. All rights reserved.
++// SPDX-License-Identifier: MIT
++
++package activities_test
++
++import (
++	"testing"
++
++	activities_model "gitea.dev/models/activities"
++	"gitea.dev/models/unittest"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func TestPushSubscriptionCRUD(t *testing.T) {
++	require.NoError(t, unittest.PrepareTestDatabase())
++
++	sub1, err := activities_model.UpsertPushSubscription(t.Context(), &activities_model.PushSubscription{
++		UserID:     1,
++		Endpoint:   "https://push.example.com/sub/1",
++		P256dh:     "key1",
++		Auth:       "auth1",
++		DeviceName: "Laptop",
++		UserAgent:  "Browser/1",
++	})
++	require.NoError(t, err)
++	assert.NotZero(t, sub1.ID)
++	assert.Equal(t, activities_model.HashPushEndpoint(sub1.Endpoint), sub1.EndpointHash)
++
++	sub2, err := activities_model.UpsertPushSubscription(t.Context(), &activities_model.PushSubscription{
++		UserID:     1,
++		Endpoint:   "https://push.example.com/sub/2",
++		P256dh:     "key2",
++		Auth:       "auth2",
++		DeviceName: "Phone",
++		UserAgent:  "Browser/2",
++	})
++	require.NoError(t, err)
++
++	list, err := activities_model.ListPushSubscriptionsByUser(t.Context(), 1)
++	require.NoError(t, err)
++	require.Len(t, list, 2)
++	assert.Equal(t, sub2.ID, list[0].ID)
++	assert.Equal(t, sub1.ID, list[1].ID)
++
++	// Reassigning the same endpoint moves ownership to the new user
++	reassigned, err := activities_model.UpsertPushSubscription(t.Context(), &activities_model.PushSubscription{
++		UserID:     2,
++		Endpoint:   sub1.Endpoint,
++		P256dh:     "key1-new",
++		Auth:       "auth1-new",
++		DeviceName: "Shared Laptop",
++		UserAgent:  "Browser/3",
++	})
++	require.NoError(t, err)
++	assert.Equal(t, sub1.ID, reassigned.ID)
++	assert.EqualValues(t, 2, reassigned.UserID)
++	assert.Equal(t, "Shared Laptop", reassigned.DeviceName)
++
++	listUser1, err := activities_model.ListPushSubscriptionsByUser(t.Context(), 1)
++	require.NoError(t, err)
++	require.Len(t, listUser1, 1)
++	assert.Equal(t, sub2.ID, listUser1[0].ID)
++
++	// Cross-user delete must not remove another user's subscription
++	deleted, err := activities_model.DeletePushSubscriptionByID(t.Context(), reassigned.ID, 1)
++	require.NoError(t, err)
++	assert.False(t, deleted)
++
++	deleted, err = activities_model.DeletePushSubscriptionByEndpoint(t.Context(), 2, sub1.Endpoint)
++	require.NoError(t, err)
++	assert.True(t, deleted)
++
++	require.NoError(t, activities_model.DeletePushSubscriptionByEndpointHash(t.Context(), sub2.EndpointHash))
++	listUser1, err = activities_model.ListPushSubscriptionsByUser(t.Context(), 1)
++	require.NoError(t, err)
++	assert.Empty(t, listUser1)
++}
+diff --git a/models/user/setting_options.go b/models/user/setting_options.go
+index de8d96f4b7..45185d726c 100644
+--- a/models/user/setting_options.go
++++ b/models/user/setting_options.go
+@@ -28,6 +28,9 @@ const (
+ 	SettingEmailNotificationGiteaActionsFailureOnly = "failure-only" // Default for actions email preference
+ 	SettingEmailNotificationGiteaActionsDisabled    = "disabled"
+ 
++	SettingsKeyNotificationForeground = "notification.foreground_enabled"
++	SettingsKeyNotificationBackground = "notification.background_enabled"
++
+ 	SettingsKeyManagedSSHKey = "managed_ssh.key"
+ 
+ 	SettingsKeyActionsConfig = "actions.config"
+diff --git a/modules/public/service_worker.go b/modules/public/service_worker.go
+new file mode 100644
+index 0000000000..a1305796f2
+--- /dev/null
++++ b/modules/public/service_worker.go
+@@ -0,0 +1,83 @@
++// Copyright 2026 The Gitea Authors. All rights reserved.
++// SPDX-License-Identifier: MIT
++
++package public
++
++import (
++	"context"
++	"io"
++	"net/http"
++	"os"
++	"time"
++
++	"gitea.dev/modules/log"
++	"gitea.dev/modules/setting"
++)
++
++const serviceWorkerSourcePath = "web_src/js/notifications-serviceworker.ts"
++
++// ServiceWorkerHandlerFunc serves the notifications Service Worker with a root scope header and no-cache policy.
++func ServiceWorkerHandlerFunc() http.HandlerFunc {
++	assetFS := AssetFS()
++	return func(w http.ResponseWriter, req *http.Request) {
++		if req.Method != http.MethodGet && req.Method != http.MethodHead {
++			w.WriteHeader(http.StatusMethodNotAllowed)
++			return
++		}
++		w.Header().Set("Service-Worker-Allowed", setting.AppSubURL+"/")
++		w.Header().Set("Cache-Control", "no-cache")
++		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
++
++		if IsViteDevMode() {
++			devURL := getViteDevServerBaseURL() + "/" + serviceWorkerSourcePath
++			ctx, cancel := context.WithTimeout(req.Context(), 5*time.Second)
++			defer cancel()
++			proxyReq, err := http.NewRequestWithContext(ctx, http.MethodGet, devURL, nil)
++			if err != nil {
++				http.Error(w, "service worker request failed", http.StatusBadGateway)
++				return
++			}
++			resp, err := http.DefaultClient.Do(proxyReq)
++			if err != nil {
++				log.Error("ServiceWorkerHandlerFunc: fetch dev service worker failed: %v", err)
++				http.Error(w, "service worker unavailable", http.StatusBadGateway)
++				return
++			}
++			defer resp.Body.Close()
++			if resp.StatusCode != http.StatusOK {
++				w.WriteHeader(resp.StatusCode)
++				return
++			}
++			if req.Method == http.MethodHead {
++				w.WriteHeader(http.StatusOK)
++				return
++			}
++			_, _ = io.Copy(w, resp.Body)
++			return
++		}
++
++		entry := getManifestData().entries[serviceWorkerSourcePath]
++		if entry == nil {
++			w.WriteHeader(http.StatusNotFound)
++			return
++		}
++		f, err := http.FS(assetFS).Open("assets/" + entry.File)
++		if err != nil {
++			if os.IsNotExist(err) {
++				w.WriteHeader(http.StatusNotFound)
++				return
++			}
++			log.Error("ServiceWorkerHandlerFunc: open %q failed: %v", entry.File, err)
++			w.WriteHeader(http.StatusInternalServerError)
++			return
++		}
++		defer f.Close()
++		fi, err := f.Stat()
++		if err != nil {
++			log.Error("ServiceWorkerHandlerFunc: stat %q failed: %v", entry.File, err)
++			w.WriteHeader(http.StatusInternalServerError)
++			return
++		}
++		http.ServeContent(w, req, "service-worker.js", fi.ModTime(), f)
++	}
++}
+diff --git a/modules/setting/ui.go b/modules/setting/ui.go
+index bd2ba1bc9e..fbaeeb5508 100644
+--- a/modules/setting/ui.go
++++ b/modules/setting/ui.go
+@@ -54,9 +54,13 @@ var UI = struct {
+ 	DefaultShowFullName bool
+ 
+ 	Notification struct {
+-		MinTimeout  time.Duration
+-		TimeoutStep time.Duration
+-		MaxTimeout  time.Duration
++		MinTimeout              time.Duration
++		TimeoutStep             time.Duration
++		MaxTimeout              time.Duration
++		EnablePushNotifications bool
++		VAPIDPublicKey          string `ini:"VAPID_PUBLIC_KEY"`
++		VAPIDPrivateKey         string `ini:"VAPID_PRIVATE_KEY"`
++		VAPIDSubject            string `ini:"VAPID_SUBJECT"`
+ 	} `ini:"ui.notification"`
+ 
+ 	SVG struct {
+@@ -109,13 +113,18 @@ var UI = struct {
+ 	AmbiguousUnicodeDetection: true,
+ 
+ 	Notification: struct {
+-		MinTimeout  time.Duration
+-		TimeoutStep time.Duration
+-		MaxTimeout  time.Duration
++		MinTimeout              time.Duration
++		TimeoutStep             time.Duration
++		MaxTimeout              time.Duration
++		EnablePushNotifications bool
++		VAPIDPublicKey          string `ini:"VAPID_PUBLIC_KEY"`
++		VAPIDPrivateKey         string `ini:"VAPID_PRIVATE_KEY"`
++		VAPIDSubject            string `ini:"VAPID_SUBJECT"`
+ 	}{
+-		MinTimeout:  10 * time.Second,
+-		TimeoutStep: 10 * time.Second,
+-		MaxTimeout:  60 * time.Second,
++		MinTimeout:              10 * time.Second,
++		TimeoutStep:             10 * time.Second,
++		MaxTimeout:              60 * time.Second,
++		EnablePushNotifications: true,
+ 	},
+ 	SVG: struct {
+ 		Enabled bool `ini:"ENABLE_RENDER"`
+diff --git a/modules/structs/notifications.go b/modules/structs/notifications.go
+index 20232486a9..6257e422c1 100644
+--- a/modules/structs/notifications.go
++++ b/modules/structs/notifications.go
+@@ -77,3 +77,18 @@ const (
+ 	// NotifySubjectRepository a repository is subject of an notification
+ 	NotifySubjectRepository NotifySubjectType = "Repository"
+ )
++
++// WebNotification represents a real-time foreground or Web Push notification payload
++type WebNotification struct {
++	Title             string `json:"title"`
++	Body              string `json:"body"`
++	URL               string `json:"url"`
++	Tag               string `json:"tag"`
++	Source            string `json:"source"`
++	RepoName          string `json:"repoName,omitempty"`
++	IssueIndex        int64  `json:"issueIndex,omitempty"`
++	ActorName         string `json:"actorName,omitempty"`
++	Icon              string `json:"icon,omitempty"`
++	IsTest            bool   `json:"isTest,omitempty"`
++	ForegroundEnabled bool   `json:"foregroundEnabled,omitempty"`
++}
+diff --git a/modules/system/item_runtime.go b/modules/system/item_runtime.go
+index 4cb23404c9..543d238f51 100644
+--- a/modules/system/item_runtime.go
++++ b/modules/system/item_runtime.go
+@@ -19,3 +19,12 @@ type LastConfig struct {
+ func (LastConfig) StateName() string {
+ 	return "last-config"
+ }
++
++type WebPushVAPIDState struct {
++	PublicKey           string `json:"public_key"`
++	EncryptedPrivateKey string `json:"encrypted_private_key"`
++}
++
++func (WebPushVAPIDState) StateName() string {
++	return "webpush-vapid"
++}
+diff --git a/modules/webpush/webpush.go b/modules/webpush/webpush.go
+new file mode 100644
+index 0000000000..15c3c01b0a
+--- /dev/null
++++ b/modules/webpush/webpush.go
+@@ -0,0 +1,288 @@
++// Copyright 2026 The Gitea Authors. All rights reserved.
++// SPDX-License-Identifier: MIT
++
++package webpush
++
++import (
++	"bytes"
++	"context"
++	"crypto/aes"
++	"crypto/cipher"
++	"crypto/ecdh"
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/hkdf"
++	"crypto/rand"
++	"crypto/sha256"
++	"encoding/base64"
++	"encoding/binary"
++	"errors"
++	"fmt"
++	"io"
++	"net/http"
++	"net/url"
++	"slices"
++	"strconv"
++	"strings"
++	"time"
++
++	"gitea.dev/modules/json"
++)
++
++const (
++	defaultRecordSize = 4096
++	headerSize        = 16 + 4 + 1 + 65 // salt + rs + idlen + uncompressed P-256 key
++	recordOverhead    = 1 + 16          // 0x02 delimiter + AES-128-GCM tag
++	maxPlaintextSize  = defaultRecordSize - headerSize - recordOverhead
++	maxEndpointLen    = 2048
++	maxTopicLen       = 32
++	defaultTTL        = 86400
++	defaultUrgency    = "normal"
++)
++
++var (
++	ErrSubscriptionGone    = errors.New("push subscription is gone")
++	ErrInvalidSubscription = errors.New("invalid push subscription")
++	ErrPayloadTooLarge     = errors.New("push payload exceeds maximum size")
++)
++
++type Subscription struct {
++	Endpoint string
++	P256dh   string
++	Auth     string
++}
++
++type Options struct {
++	VAPIDPublicKey  string
++	VAPIDPrivateKey string
++	Subject         string
++	Topic           string
++	Urgency         string
++	TTL             int
++}
++
++// GenerateVAPIDKeys generates a base64url-encoded P-256 VAPID key pair.
++func GenerateVAPIDKeys() (publicKey, privateKey string, err error) {
++	priv, err := ecdh.P256().GenerateKey(rand.Reader)
++	if err != nil {
++		return "", "", fmt.Errorf("GenerateVAPIDKeys: %w", err)
++	}
++	return base64.RawURLEncoding.EncodeToString(priv.PublicKey().Bytes()),
++		base64.RawURLEncoding.EncodeToString(priv.Bytes()),
++		nil
++}
++
++func decodeBase64URL(encoded string) ([]byte, error) {
++	return base64.RawURLEncoding.DecodeString(strings.TrimRight(encoded, "="))
++}
++
++// ValidateSubscription validates the endpoint URL and encryption keys of a push subscription.
++func ValidateSubscription(sub Subscription) error {
++	if sub.Endpoint == "" || len(sub.Endpoint) > maxEndpointLen {
++		return fmt.Errorf("%w: invalid endpoint length", ErrInvalidSubscription)
++	}
++	u, err := url.Parse(sub.Endpoint)
++	if err != nil || u.Scheme != "https" || u.Host == "" {
++		return fmt.Errorf("%w: endpoint must be an https URL", ErrInvalidSubscription)
++	}
++	p256dhBytes, err := decodeBase64URL(sub.P256dh)
++	if err != nil {
++		return fmt.Errorf("%w: invalid p256dh encoding", ErrInvalidSubscription)
++	}
++	if _, err := ecdh.P256().NewPublicKey(p256dhBytes); err != nil || len(p256dhBytes) != 65 {
++		return fmt.Errorf("%w: invalid p256dh key", ErrInvalidSubscription)
++	}
++	authBytes, err := decodeBase64URL(sub.Auth)
++	if err != nil || len(authBytes) != 16 {
++		return fmt.Errorf("%w: invalid auth secret", ErrInvalidSubscription)
++	}
++	return nil
++}
++
++// Encrypt encrypts plaintext using RFC 8291 (aes128gcm) for the subscriber's keys.
++func Encrypt(plaintext []byte, p256dh, auth string) ([]byte, error) {
++	uaPublicBytes, err := decodeBase64URL(p256dh)
++	if err != nil || len(uaPublicBytes) != 65 {
++		return nil, fmt.Errorf("%w: invalid p256dh key", ErrInvalidSubscription)
++	}
++	authSecret, err := decodeBase64URL(auth)
++	if err != nil || len(authSecret) != 16 {
++		return nil, fmt.Errorf("%w: invalid auth secret", ErrInvalidSubscription)
++	}
++	asPrivate, err := ecdh.P256().GenerateKey(rand.Reader)
++	if err != nil {
++		return nil, fmt.Errorf("Encrypt: %w", err)
++	}
++	salt := make([]byte, 16)
++	if _, err := io.ReadFull(rand.Reader, salt); err != nil {
++		return nil, fmt.Errorf("Encrypt: %w", err)
++	}
++	return encryptWithParams(plaintext, uaPublicBytes, authSecret, asPrivate, salt, defaultRecordSize)
++}
++
++func encryptWithParams(plaintext, uaPublicBytes, authSecret []byte, asPrivate *ecdh.PrivateKey, salt []byte, recordSize uint32) ([]byte, error) {
++	if len(plaintext) > maxPlaintextSize || len(plaintext) > int(recordSize)-recordOverhead {
++		return nil, ErrPayloadTooLarge
++	}
++	uaPublic, err := ecdh.P256().NewPublicKey(uaPublicBytes)
++	if err != nil {
++		return nil, fmt.Errorf("%w: invalid p256dh key", ErrInvalidSubscription)
++	}
++	asPublicBytes := asPrivate.PublicKey().Bytes()
++
++	ecdhSecret, err := asPrivate.ECDH(uaPublic)
++	if err != nil {
++		return nil, fmt.Errorf("encryptWithParams: %w", err)
++	}
++	keyInfo := slices.Concat([]byte("WebPush: info\x00"), uaPublicBytes, asPublicBytes)
++	ikm, err := hkdf.Key(sha256.New, ecdhSecret, authSecret, string(keyInfo), 32)
++	if err != nil {
++		return nil, fmt.Errorf("encryptWithParams: %w", err)
++	}
++	prk, err := hkdf.Extract(sha256.New, ikm, salt)
++	if err != nil {
++		return nil, fmt.Errorf("encryptWithParams: %w", err)
++	}
++	cek, err := hkdf.Expand(sha256.New, prk, "Content-Encoding: aes128gcm\x00", 16)
++	if err != nil {
++		return nil, fmt.Errorf("encryptWithParams: %w", err)
++	}
++	nonce, err := hkdf.Expand(sha256.New, prk, "Content-Encoding: nonce\x00", 12)
++	if err != nil {
++		return nil, fmt.Errorf("encryptWithParams: %w", err)
++	}
++
++	block, err := aes.NewCipher(cek)
++	if err != nil {
++		return nil, fmt.Errorf("encryptWithParams: %w", err)
++	}
++	gcm, err := cipher.NewGCM(block)
++	if err != nil {
++		return nil, fmt.Errorf("encryptWithParams: %w", err)
++	}
++	record := append(slices.Clone(plaintext), 0x02)
++	ciphertext := gcm.Seal(nil, nonce, record, nil)
++
++	out := make([]byte, headerSize+len(ciphertext))
++	copy(out[0:16], salt)
++	binary.BigEndian.PutUint32(out[16:20], recordSize)
++	out[20] = byte(len(asPublicBytes))
++	copy(out[21:headerSize], asPublicBytes)
++	copy(out[headerSize:], ciphertext)
++	return out, nil
++}
++
++// BuildVAPIDHeader builds an RFC 8292 Authorization header using ES256.
++func BuildVAPIDHeader(endpointURL *url.URL, subject, publicKey, privateKey string, now time.Time) (string, error) {
++	privBytes, err := decodeBase64URL(privateKey)
++	if err != nil {
++		return "", fmt.Errorf("BuildVAPIDHeader: decode private key: %w", err)
++	}
++	ecdsaPriv, err := ecdsa.ParseRawPrivateKey(elliptic.P256(), privBytes)
++	if err != nil {
++		return "", fmt.Errorf("BuildVAPIDHeader: parse private key: %w", err)
++	}
++
++	headerJSON, err := json.Marshal(struct {
++		Typ string `json:"typ"`
++		Alg string `json:"alg"`
++	}{Typ: "JWT", Alg: "ES256"})
++	if err != nil {
++		return "", fmt.Errorf("BuildVAPIDHeader: marshal header: %w", err)
++	}
++	claimsJSON, err := json.Marshal(struct {
++		Aud string `json:"aud"`
++		Exp int64  `json:"exp"`
++		Sub string `json:"sub"`
++	}{
++		Aud: endpointURL.Scheme + "://" + endpointURL.Host,
++		Exp: now.Add(12 * time.Hour).Unix(),
++		Sub: subject,
++	})
++	if err != nil {
++		return "", fmt.Errorf("BuildVAPIDHeader: marshal claims: %w", err)
++	}
++
++	signingInput := base64.RawURLEncoding.EncodeToString(headerJSON) + "." + base64.RawURLEncoding.EncodeToString(claimsJSON)
++	digest := sha256.Sum256([]byte(signingInput))
++	r, s, err := ecdsa.Sign(rand.Reader, ecdsaPriv, digest[:])
++	if err != nil {
++		return "", fmt.Errorf("BuildVAPIDHeader: sign: %w", err)
++	}
++	var sig [64]byte
++	r.FillBytes(sig[:32])
++	s.FillBytes(sig[32:])
++
++	return fmt.Sprintf("vapid t=%s.%s, k=%s", signingInput, base64.RawURLEncoding.EncodeToString(sig[:]), publicKey), nil
++}
++
++func sanitizeTopic(topic string) string {
++	var b strings.Builder
++	for _, r := range topic {
++		if (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
++			b.WriteRune(r)
++			if b.Len() == maxTopicLen {
++				break
++			}
++		}
++	}
++	return b.String()
++}
++
++// Send encrypts payload and delivers it to the Web Push endpoint.
++func Send(ctx context.Context, client *http.Client, sub Subscription, payload []byte, opts Options) error {
++	if err := ValidateSubscription(sub); err != nil {
++		return err
++	}
++	endpointURL, err := url.Parse(sub.Endpoint)
++	if err != nil {
++		return fmt.Errorf("%w: %w", ErrInvalidSubscription, err)
++	}
++	body, err := Encrypt(payload, sub.P256dh, sub.Auth)
++	if err != nil {
++		return err
++	}
++	authHeader, err := BuildVAPIDHeader(endpointURL, opts.Subject, opts.VAPIDPublicKey, opts.VAPIDPrivateKey, time.Now())
++	if err != nil {
++		return err
++	}
++
++	ttl := opts.TTL
++	if ttl <= 0 {
++		ttl = defaultTTL
++	}
++	urgency := opts.Urgency
++	if urgency == "" {
++		urgency = defaultUrgency
++	}
++
++	req, err := http.NewRequestWithContext(ctx, http.MethodPost, sub.Endpoint, bytes.NewReader(body))
++	if err != nil {
++		return fmt.Errorf("Send: %w", err)
++	}
++	req.Header.Set("Authorization", authHeader)
++	req.Header.Set("Content-Encoding", "aes128gcm")
++	req.Header.Set("Content-Type", "application/octet-stream")
++	req.Header.Set("TTL", strconv.Itoa(ttl))
++	req.Header.Set("Urgency", urgency)
++	if topic := sanitizeTopic(opts.Topic); topic != "" {
++		req.Header.Set("Topic", topic)
++	}
++
++	resp, err := client.Do(req)
++	if err != nil {
++		return fmt.Errorf("Send: %w", err)
++	}
++	defer func() {
++		_, _ = io.Copy(io.Discard, resp.Body)
++		_ = resp.Body.Close()
++	}()
++
++	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
++		return nil
++	}
++	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
++		return ErrSubscriptionGone
++	}
++	return fmt.Errorf("Send: unexpected status %d", resp.StatusCode)
++}
+diff --git a/modules/webpush/webpush_test.go b/modules/webpush/webpush_test.go
+new file mode 100644
+index 0000000000..f0b69dfb2e
+--- /dev/null
++++ b/modules/webpush/webpush_test.go
+@@ -0,0 +1,208 @@
++// Copyright 2026 The Gitea Authors. All rights reserved.
++// SPDX-License-Identifier: MIT
++
++package webpush
++
++import (
++	"crypto/aes"
++	"crypto/cipher"
++	"crypto/ecdh"
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/hkdf"
++	"crypto/sha256"
++	"encoding/base64"
++	"encoding/binary"
++	"io"
++	"math/big"
++	"net/http"
++	"net/http/httptest"
++	"slices"
++	"strings"
++	"testing"
++	"time"
++
++	"gitea.dev/modules/json"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func decryptRFC8291(t *testing.T, body []byte, uaPrivate *ecdh.PrivateKey, authSecret []byte) []byte {
++	t.Helper()
++	require.Greater(t, len(body), headerSize+recordOverhead)
++	salt := body[0:16]
++	rs := binary.BigEndian.Uint32(body[16:20])
++	assert.EqualValues(t, defaultRecordSize, rs)
++	idLen := int(body[20])
++	require.Equal(t, 65, idLen)
++	asPublicBytes := body[21 : 21+idLen]
++	ciphertext := body[21+idLen:]
++
++	asPublic, err := ecdh.P256().NewPublicKey(asPublicBytes)
++	require.NoError(t, err)
++	ecdhSecret, err := uaPrivate.ECDH(asPublic)
++	require.NoError(t, err)
++	uaPublicBytes := uaPrivate.PublicKey().Bytes()
++
++	keyInfo := slices.Concat([]byte("WebPush: info\x00"), uaPublicBytes, asPublicBytes)
++	ikm, err := hkdf.Key(sha256.New, ecdhSecret, authSecret, string(keyInfo), 32)
++	require.NoError(t, err)
++	prk, err := hkdf.Extract(sha256.New, ikm, salt)
++	require.NoError(t, err)
++	cek, err := hkdf.Expand(sha256.New, prk, "Content-Encoding: aes128gcm\x00", 16)
++	require.NoError(t, err)
++	nonce, err := hkdf.Expand(sha256.New, prk, "Content-Encoding: nonce\x00", 12)
++	require.NoError(t, err)
++
++	block, err := aes.NewCipher(cek)
++	require.NoError(t, err)
++	gcm, err := cipher.NewGCM(block)
++	require.NoError(t, err)
++	record, err := gcm.Open(nil, nonce, ciphertext, nil)
++	require.NoError(t, err)
++	require.NotEmpty(t, record)
++	assert.Equal(t, byte(0x02), record[len(record)-1])
++	return record[:len(record)-1]
++}
++
++func TestGenerateVAPIDKeys(t *testing.T) {
++	pub, priv, err := GenerateVAPIDKeys()
++	require.NoError(t, err)
++
++	pubBytes, err := decodeBase64URL(pub)
++	require.NoError(t, err)
++	privBytes, err := decodeBase64URL(priv)
++	require.NoError(t, err)
++	assert.Len(t, pubBytes, 65)
++	assert.Len(t, privBytes, 32)
++
++	key, err := ecdh.P256().NewPrivateKey(privBytes)
++	require.NoError(t, err)
++	assert.Equal(t, pubBytes, key.PublicKey().Bytes())
++}
++
++func TestValidateSubscription(t *testing.T) {
++	pub, _, err := GenerateVAPIDKeys()
++	require.NoError(t, err)
++	auth := base64.RawURLEncoding.EncodeToString(make([]byte, 16))
++
++	assert.NoError(t, ValidateSubscription(Subscription{
++		Endpoint: "https://push.example.com/sub/1",
++		P256dh:   pub,
++		Auth:     auth,
++	}))
++	assert.ErrorIs(t, ValidateSubscription(Subscription{
++		Endpoint: "http://push.example.com/sub/1",
++		P256dh:   pub,
++		Auth:     auth,
++	}), ErrInvalidSubscription)
++	assert.ErrorIs(t, ValidateSubscription(Subscription{
++		Endpoint: "https://push.example.com/sub/1",
++		P256dh:   "invalid",
++		Auth:     auth,
++	}), ErrInvalidSubscription)
++	assert.ErrorIs(t, ValidateSubscription(Subscription{
++		Endpoint: "https://push.example.com/sub/1",
++		P256dh:   pub,
++		Auth:     base64.RawURLEncoding.EncodeToString(make([]byte, 8)),
++	}), ErrInvalidSubscription)
++}
++
++func TestEncryptRFC8291Vector(t *testing.T) {
++	// RFC 8291 Section 5 test vector
++	uaPrivBytes, err := decodeBase64URL("q1dXpw3UpT5VOmu_cf_v6ih07Aems3njxI-JWgLcM94")
++	require.NoError(t, err)
++	asPrivBytes, err := decodeBase64URL("yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw")
++	require.NoError(t, err)
++	authSecret, err := decodeBase64URL("BTBZMqHH6r4Tts7J_aSIgg")
++	require.NoError(t, err)
++	salt, err := decodeBase64URL("DGv6ra1nlYgDCS1FRnbzlw")
++	require.NoError(t, err)
++
++	uaPriv, err := ecdh.P256().NewPrivateKey(uaPrivBytes)
++	require.NoError(t, err)
++	asPriv, err := ecdh.P256().NewPrivateKey(asPrivBytes)
++	require.NoError(t, err)
++
++	plaintext := []byte("When I grow up, I want to be a watermelon")
++	encrypted, err := encryptWithParams(plaintext, uaPriv.PublicKey().Bytes(), authSecret, asPriv, salt, defaultRecordSize)
++	require.NoError(t, err)
++	assert.True(t, strings.HasPrefix(base64.RawURLEncoding.EncodeToString(encrypted), "DGv6ra1nlYgDCS1FRnbzlwAAEABBB"))
++	assert.Equal(t, plaintext, decryptRFC8291(t, encrypted, uaPriv, authSecret))
++
++	_, err = encryptWithParams(make([]byte, maxPlaintextSize+1), uaPriv.PublicKey().Bytes(), authSecret, asPriv, salt, defaultRecordSize)
++	assert.ErrorIs(t, err, ErrPayloadTooLarge)
++}
++
++func TestSend(t *testing.T) {
++	vapidPub, vapidPriv, err := GenerateVAPIDKeys()
++	require.NoError(t, err)
++	uaPub, uaPrivB64, err := GenerateVAPIDKeys()
++	require.NoError(t, err)
++	uaPrivBytes, err := decodeBase64URL(uaPrivB64)
++	require.NoError(t, err)
++	uaPriv, err := ecdh.P256().NewPrivateKey(uaPrivBytes)
++	require.NoError(t, err)
++	authSecret := []byte("0123456789abcdef")
++	authB64 := base64.RawURLEncoding.EncodeToString(authSecret)
++	payload := []byte(`{"title":"hello","body":"world"}`)
++
++	statusCode := http.StatusCreated
++	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		assert.Equal(t, http.MethodPost, r.Method)
++		assert.Equal(t, "aes128gcm", r.Header.Get("Content-Encoding"))
++		assert.Equal(t, "application/octet-stream", r.Header.Get("Content-Type"))
++		assert.Equal(t, "issue-1", r.Header.Get("Topic"))
++
++		authHeader := r.Header.Get("Authorization")
++		tokenPart, keyPart, ok := strings.Cut(strings.TrimPrefix(authHeader, "vapid t="), ", k=")
++		require.True(t, ok)
++		assert.Equal(t, vapidPub, keyPart)
++
++		segments := strings.Split(tokenPart, ".")
++		require.Len(t, segments, 3)
++		claimsBytes, err := decodeBase64URL(segments[1])
++		require.NoError(t, err)
++		var claims struct {
++			Aud string `json:"aud"`
++			Exp int64  `json:"exp"`
++			Sub string `json:"sub"`
++		}
++		require.NoError(t, json.Unmarshal(claimsBytes, &claims))
++		assert.Equal(t, "https://"+r.Host, claims.Aud)
++		assert.Equal(t, "mailto:admin@example.com", claims.Sub)
++		assert.Greater(t, claims.Exp, time.Now().Unix())
++
++		pubBytes, err := decodeBase64URL(vapidPub)
++		require.NoError(t, err)
++		x, y := elliptic.Unmarshal(elliptic.P256(), pubBytes)
++		sigBytes, err := decodeBase64URL(segments[2])
++		require.NoError(t, err)
++		require.Len(t, sigBytes, 64)
++		digest := sha256.Sum256([]byte(segments[0] + "." + segments[1]))
++		assert.True(t, ecdsa.Verify(&ecdsa.PublicKey{Curve: elliptic.P256(), X: x, Y: y}, digest[:], new(big.Int).SetBytes(sigBytes[:32]), new(big.Int).SetBytes(sigBytes[32:])))
++
++		body, err := io.ReadAll(r.Body)
++		require.NoError(t, err)
++		assert.Equal(t, payload, decryptRFC8291(t, body, uaPriv, authSecret))
++		w.WriteHeader(statusCode)
++	}))
++	defer srv.Close()
++
++	sub := Subscription{Endpoint: srv.URL + "/sub/1", P256dh: uaPub, Auth: authB64}
++	opts := Options{VAPIDPublicKey: vapidPub, VAPIDPrivateKey: vapidPriv, Subject: "mailto:admin@example.com", Topic: "issue-1"}
++
++	assert.NoError(t, Send(t.Context(), srv.Client(), sub, payload, opts))
++
++	statusCode = http.StatusGone
++	assert.ErrorIs(t, Send(t.Context(), srv.Client(), sub, payload, opts), ErrSubscriptionGone)
++
++	statusCode = http.StatusNotFound
++	assert.ErrorIs(t, Send(t.Context(), srv.Client(), sub, payload, opts), ErrSubscriptionGone)
++
++	statusCode = http.StatusInternalServerError
++	err = Send(t.Context(), srv.Client(), sub, payload, opts)
++	assert.Error(t, err)
++	assert.NotErrorIs(t, err, ErrSubscriptionGone)
++}
+diff --git a/options/locale/locale_en-US.json b/options/locale/locale_en-US.json
+index 4dfd838feb..931a764051 100644
+--- a/options/locale/locale_en-US.json
++++ b/options/locale/locale_en-US.json
+@@ -944,6 +944,35 @@
+   "settings.email_notifications.andyourown": "And Your Own Notifications",
+   "settings.email_notifications.actions.desc": "Notifications for workflow runs on repositories set up with <a target=\"_blank\" href=\"%s\">Gitea Actions</a>.",
+   "settings.email_notifications.actions.failure_only": "Only notify for failed workflow runs",
++  "settings.browser_notifications.title": "Browser Notifications",
++  "settings.browser_notifications.desc": "Receive real-time notifications inside Gitea and background push notifications on your devices.",
++  "settings.browser_notifications.foreground": "Enable foreground notifications",
++  "settings.browser_notifications.foreground_desc": "Show clickable real-time notification popups while a Gitea tab is active.",
++  "settings.browser_notifications.background": "Enable background push notifications",
++  "settings.browser_notifications.background_desc": "Deliver system notifications to your subscribed devices even when Gitea tabs are closed.",
++  "settings.browser_notifications.submit": "Save Browser Notification Preferences",
++  "settings.browser_notifications.saved": "Your browser notification preferences have been updated.",
++  "settings.browser_notifications.devices_title": "Push Notification Devices",
++  "settings.browser_notifications.devices_desc": "Manage browsers and devices subscribed to receive background push notifications.",
++  "settings.browser_notifications.device_name": "Device Name (optional)",
++  "settings.browser_notifications.device_name_placeholder": "e.g. Work Laptop",
++  "settings.browser_notifications.enable_device": "Enable on This Device",
++  "settings.browser_notifications.disable_device": "Disable on This Device",
++  "settings.browser_notifications.test_button": "Send Test Notification",
++  "settings.browser_notifications.test_body": "This is a test notification from Gitea.",
++  "settings.browser_notifications.test_sent": "Test notification sent.",
++  "settings.browser_notifications.test_none": "No active foreground session or subscribed push device received the test notification.",
++  "settings.browser_notifications.test_partial_failure": "Test notification sent, but delivery failed for %d device(s).",
++  "settings.browser_notifications.current_device": "This device",
++  "settings.browser_notifications.no_devices": "No devices are currently subscribed to background push notifications.",
++  "settings.browser_notifications.device_removed": "The push notification device has been removed.",
++  "settings.browser_notifications.status_enabled": "Background push notifications are enabled on this browser.",
++  "settings.browser_notifications.status_disabled": "Background push notifications are not enabled on this browser.",
++  "settings.browser_notifications.error_insecure": "Push notifications require a secure context (HTTPS or localhost).",
++  "settings.browser_notifications.error_unsupported": "This browser does not support Web Push notifications.",
++  "settings.browser_notifications.error_denied": "Notification permission is blocked in your browser settings.",
++  "settings.browser_notifications.error_subscribe": "Failed to enable push notifications on this device.",
++  "settings.browser_notifications.error_unsubscribe": "Failed to disable push notifications on this device.",
+   "settings.visibility": "User visibility",
+   "settings.visibility.public": "Public",
+   "settings.visibility.public_tooltip": "Visible to everyone",
+diff --git a/routers/init.go b/routers/init.go
+index 1f12b9871b..d381f80f2e 100644
+--- a/routers/init.go
++++ b/routers/init.go
+@@ -45,6 +45,7 @@ import (
+ 	markup_service "gitea.dev/services/markup"
+ 	"gitea.dev/services/mergequeue"
+ 	mirror_service "gitea.dev/services/mirror"
++	"gitea.dev/services/notifications"
+ 	"gitea.dev/services/oauth2_provider"
+ 	packages_spec "gitea.dev/services/packages/pkgspec"
+ 	pull_service "gitea.dev/services/pull"
+@@ -152,6 +153,7 @@ func InitWebInstalled(ctx context.Context) {
+ 	mustInitCtx(ctx, automerge.Init)
+ 	mustInit(task.Init)
+ 	mustInit(websocket_service.Init)
++	mustInitCtx(ctx, notifications.InitWebPush)
+ 	mustInitCtx(ctx, mailer_incoming.Init)
+ 
+ 	mustInitCtx(ctx, syncAppConfForGit)
+diff --git a/routers/web/user/setting/notifications.go b/routers/web/user/setting/notifications.go
+index 528e70da00..5868b05795 100644
+--- a/routers/web/user/setting/notifications.go
++++ b/routers/web/user/setting/notifications.go
+@@ -5,35 +5,53 @@ package setting
+ 
+ import (
+ 	"net/http"
++	"strconv"
+ 
++	activities_model "gitea.dev/models/activities"
+ 	"gitea.dev/models/unit"
+ 	user_model "gitea.dev/models/user"
++	"gitea.dev/modules/jsonlimit"
+ 	"gitea.dev/modules/optional"
+ 	"gitea.dev/modules/setting"
+ 	"gitea.dev/modules/templates"
+ 	"gitea.dev/services/context"
++	"gitea.dev/services/notifications"
+ 	"gitea.dev/services/user"
++	websocket_service "gitea.dev/services/websocket"
+ )
+ 
+ const tplSettingsNotifications templates.TplName = "user/settings/notifications"
+ 
+ // Notifications render user's notifications settings
+ func Notifications(ctx *context.Context) {
+-	if !setting.Service.EnableNotifyMail {
+-		ctx.NotFound()
+-		return
+-	}
+-
+ 	ctx.Data["Title"] = ctx.Tr("notifications")
+ 	ctx.Data["PageIsSettingsNotifications"] = true
+-	ctx.Data["EmailNotificationsPreference"] = ctx.Doer.EmailNotificationsPreference
+ 
+-	actionsEmailPref, err := user_model.GetUserSetting(ctx, ctx.Doer.ID, user_model.SettingsKeyEmailNotificationGiteaActions, user_model.SettingEmailNotificationGiteaActionsFailureOnly)
+-	if err != nil {
+-		ctx.ServerErrorAuto(err)
+-		return
++	if setting.Service.EnableNotifyMail {
++		ctx.Data["EmailNotificationsPreference"] = ctx.Doer.EmailNotificationsPreference
++		actionsEmailPref, err := user_model.GetUserSetting(ctx, ctx.Doer.ID, user_model.SettingsKeyEmailNotificationGiteaActions, user_model.SettingEmailNotificationGiteaActionsFailureOnly)
++		if err != nil {
++			ctx.ServerErrorAuto(err)
++			return
++		}
++		ctx.Data["ActionsEmailNotificationsPreference"] = actionsEmailPref
++	}
++
++	vapidPublicKey := notifications.GetVAPIDPublicKey()
++	pushEnabled := setting.UI.Notification.EnablePushNotifications && vapidPublicKey != ""
++	ctx.Data["ForegroundNotificationsEnabled"] = notifications.IsForegroundEnabled(ctx, ctx.Doer.ID)
++	ctx.Data["BackgroundNotificationsEnabled"] = notifications.IsBackgroundEnabled(ctx, ctx.Doer.ID)
++	ctx.Data["PushNotificationsEnabled"] = pushEnabled
++	ctx.Data["VAPIDPublicKey"] = vapidPublicKey
++
++	if pushEnabled {
++		subs, err := activities_model.ListPushSubscriptionsByUser(ctx, ctx.Doer.ID)
++		if err != nil {
++			ctx.ServerErrorAuto(err)
++			return
++		}
++		ctx.Data["PushSubscriptions"] = subs
+ 	}
+-	ctx.Data["ActionsEmailNotificationsPreference"] = actionsEmailPref
+ 
+ 	ctx.HTML(http.StatusOK, tplSettingsNotifications)
+ }
+@@ -67,7 +85,7 @@ func NotificationsEmailPost(ctx *context.Context) {
+ 
+ // NotificationsActionsEmailPost set user's email notification preference on Gitea Actions
+ func NotificationsActionsEmailPost(ctx *context.Context) {
+-	if !setting.Actions.Enabled || unit.TypeActions.UnitGlobalDisabled() {
++	if !setting.Service.EnableNotifyMail || !setting.Actions.Enabled || unit.TypeActions.UnitGlobalDisabled() {
+ 		ctx.NotFound()
+ 		return
+ 	}
+@@ -87,3 +105,94 @@ func NotificationsActionsEmailPost(ctx *context.Context) {
+ 	ctx.Flash.Success(ctx.Tr("settings.email_preference_set_success"))
+ 	ctx.Redirect(setting.AppSubURL + "/user/settings/notifications")
+ }
++
++// NotificationsBrowserPost saves user's foreground and background browser notification preferences
++func NotificationsBrowserPost(ctx *context.Context) {
++	if err := user_model.SetUserSetting(ctx, ctx.Doer.ID, user_model.SettingsKeyNotificationForeground, strconv.FormatBool(ctx.FormBool("foreground_enabled"))); err != nil {
++		ctx.ServerErrorAuto(err)
++		return
++	}
++	if setting.UI.Notification.EnablePushNotifications {
++		if err := user_model.SetUserSetting(ctx, ctx.Doer.ID, user_model.SettingsKeyNotificationBackground, strconv.FormatBool(ctx.FormBool("background_enabled"))); err != nil {
++			ctx.ServerErrorAuto(err)
++			return
++		}
++	}
++	ctx.Flash.Success(ctx.Tr("settings.browser_notifications.saved"))
++	ctx.Redirect(setting.AppSubURL + "/user/settings/notifications")
++}
++
++// NotificationsPushSubscribePost registers or updates a Web Push subscription for the current user
++func NotificationsPushSubscribePost(ctx *context.Context) {
++	if !setting.UI.Notification.EnablePushNotifications || notifications.GetVAPIDPublicKey() == "" {
++		ctx.NotFound()
++		return
++	}
++	var req struct {
++		Endpoint   string `json:"endpoint"`
++		P256dh     string `json:"p256dh"`
++		Auth       string `json:"auth"`
++		DeviceName string `json:"deviceName"`
++	}
++	if err := jsonlimit.DecodeFromRequest(ctx.Resp, ctx.Req, 64*1024, &req); err != nil {
++		ctx.JSONError("invalid request body")
++		return
++	}
++	sub, err := notifications.ValidateAndSaveSubscription(ctx, ctx.Doer.ID, req.Endpoint, req.P256dh, req.Auth, req.DeviceName, ctx.Req.UserAgent())
++	if err != nil {
++		ctx.JSONError(err.Error())
++		return
++	}
++	ctx.JSON(http.StatusCreated, map[string]any{
++		"id":           sub.ID,
++		"deviceName":   sub.DeviceName,
++		"endpointHash": sub.EndpointHash,
++	})
++}
++
++// NotificationsPushUnsubscribePost deletes the current user's push subscription matching an endpoint
++func NotificationsPushUnsubscribePost(ctx *context.Context) {
++	var req struct {
++		Endpoint string `json:"endpoint"`
++	}
++	if err := jsonlimit.DecodeFromRequest(ctx.Resp, ctx.Req, 64*1024, &req); err != nil {
++		ctx.JSONError("invalid request body")
++		return
++	}
++	if req.Endpoint != "" {
++		if _, err := activities_model.DeletePushSubscriptionByEndpoint(ctx, ctx.Doer.ID, req.Endpoint); err != nil {
++			ctx.ServerErrorAuto(err)
++			return
++		}
++	}
++	ctx.JSONOK()
++}
++
++// NotificationsPushDeletePost removes a push subscription owned by the current user
++func NotificationsPushDeletePost(ctx *context.Context) {
++	id := ctx.FormInt64("id")
++	if _, err := activities_model.DeletePushSubscriptionByID(ctx, id, ctx.Doer.ID); err != nil {
++		ctx.ServerErrorAuto(err)
++		return
++	}
++	ctx.Flash.Success(ctx.Tr("settings.browser_notifications.device_removed"))
++	ctx.JSONRedirect(setting.AppSubURL + "/user/settings/notifications")
++}
++
++// NotificationsPushTestPost sends a test notification to active foreground tabs and subscribed push devices
++func NotificationsPushTestPost(ctx *context.Context) {
++	payload := notifications.BuildTestNotificationPayload(ctx.Locale)
++	foregroundSent := false
++	if notifications.IsForegroundEnabled(ctx, ctx.Doer.ID) {
++		foregroundSent = websocket_service.PublishTestNotification(ctx, ctx.Doer.ID, payload)
++	}
++	pushSent, pushFailed := 0, 0
++	if setting.UI.Notification.EnablePushNotifications && notifications.GetVAPIDPublicKey() != "" && notifications.IsBackgroundEnabled(ctx, ctx.Doer.ID) {
++		pushSent, pushFailed = notifications.SendTestPush(ctx, ctx.Doer.ID, payload)
++	}
++	ctx.JSON(http.StatusOK, map[string]any{
++		"foregroundSent": foregroundSent,
++		"pushSent":       pushSent,
++		"pushFailed":     pushFailed,
++	})
++}
+diff --git a/routers/web/web.go b/routers/web/web.go
+index f912b13236..cdf81d39ec 100644
+--- a/routers/web/web.go
++++ b/routers/web/web.go
+@@ -265,6 +265,7 @@ func Routes() *web.Router {
+ 
+ 	routes.Head("/", misc.DummyOK) // for health check - doesn't need to be passed through gzip handler
+ 	routes.Methods("GET, HEAD, OPTIONS", "/assets/*", routing.MarkLogLevelTrace, public.AssetsCors(), public.FileHandlerFunc())
++	routes.Methods("GET, HEAD", "/-/service-worker.js", routing.MarkLogLevelTrace, public.ServiceWorkerHandlerFunc())
+ 	routes.Methods("GET, HEAD", "/avatars/*", avatarStorageHandler(setting.Avatar.Storage, "avatars", storage.Avatars))
+ 	routes.Methods("GET, HEAD", "/repo-avatars/*", avatarStorageHandler(setting.RepoAvatar.Storage, "repo-avatars", storage.RepoAvatars))
+ 	routes.Methods("GET, HEAD", "/favicon.ico", misc.StaticRedirect("/assets/img/favicon.png"))
+@@ -653,6 +654,11 @@ func registerWebRoutes(m *web.Router, webAuth *AuthMiddleware) {
+ 			m.Get("", user_setting.Notifications)
+ 			m.Post("/email", user_setting.NotificationsEmailPost)
+ 			m.Post("/actions", user_setting.NotificationsActionsEmailPost)
++			m.Post("/browser", user_setting.NotificationsBrowserPost)
++			m.Post("/push/subscribe", user_setting.NotificationsPushSubscribePost)
++			m.Post("/push/unsubscribe", user_setting.NotificationsPushUnsubscribePost)
++			m.Post("/push/delete", user_setting.NotificationsPushDeletePost)
++			m.Post("/push/test", user_setting.NotificationsPushTestPost)
+ 		})
+ 		m.Group("/security", func() {
+ 			m.Get("", security.Security)
+diff --git a/services/notifications/payload.go b/services/notifications/payload.go
+new file mode 100644
+index 0000000000..5ba260cb19
+--- /dev/null
++++ b/services/notifications/payload.go
+@@ -0,0 +1,180 @@
++// Copyright 2026 The Gitea Authors. All rights reserved.
++// SPDX-License-Identifier: MIT
++
++package notifications
++
++import (
++	"context"
++	"fmt"
++	"strings"
++	"time"
++
++	issues_model "gitea.dev/models/issues"
++	repo_model "gitea.dev/models/repo"
++	user_model "gitea.dev/models/user"
++	"gitea.dev/modules/log"
++	"gitea.dev/modules/setting"
++	"gitea.dev/modules/structs"
++	"gitea.dev/modules/translation"
++	"gitea.dev/modules/util"
++)
++
++func IsForegroundEnabled(ctx context.Context, userID int64) bool {
++	val, err := user_model.GetUserSetting(ctx, userID, user_model.SettingsKeyNotificationForeground, "true")
++	if err != nil {
++		log.Error("IsForegroundEnabled: get setting for user %d: %v", userID, err)
++		return true
++	}
++	return val != "false"
++}
++
++func IsBackgroundEnabled(ctx context.Context, userID int64) bool {
++	val, err := user_model.GetUserSetting(ctx, userID, user_model.SettingsKeyNotificationBackground, "true")
++	if err != nil {
++		log.Error("IsBackgroundEnabled: get setting for user %d: %v", userID, err)
++		return true
++	}
++	return val != "false"
++}
++
++func notificationIconURL() string {
++	return setting.StaticURLPrefix + "/assets/img/logo.png"
++}
++
++func truncateText(s string, maxRunes int) string {
++	collapsed := strings.Join(strings.Fields(s), " ")
++	runes := []rune(collapsed)
++	if len(runes) <= maxRunes {
++		return collapsed
++	}
++	return string(runes[:maxRunes-1]) + "…"
++}
++
++func BuildIssueNotificationPayload(ctx context.Context, issueID, commentID, authorID int64) *structs.WebNotification {
++	issue, err := issues_model.GetIssueByID(ctx, issueID)
++	if err != nil {
++		log.Error("BuildIssueNotificationPayload: get issue %d: %v", issueID, err)
++		return nil
++	}
++	if err := issue.LoadRepo(ctx); err != nil {
++		log.Error("BuildIssueNotificationPayload: load repo for issue %d: %v", issueID, err)
++		return nil
++	}
++
++	var actorName string
++	if authorID > 0 {
++		if actor, err := user_model.GetUserByID(ctx, authorID); err == nil {
++			actorName = actor.GetDisplayName()
++		}
++	}
++
++	var comment *issues_model.Comment
++	if commentID > 0 {
++		if c, err := issues_model.GetCommentByID(ctx, commentID); err == nil {
++			c.Issue = issue
++			comment = c
++		}
++	}
++
++	targetURL := issue.Link()
++	if comment != nil {
++		if commentURL := comment.Link(ctx); commentURL != "" {
++			targetURL = commentURL
++		}
++	}
++
++	tag := fmt.Sprintf("issue-%d", issueID)
++	if commentID > 0 {
++		tag = fmt.Sprintf("issue-%d-comment-%d", issueID, commentID)
++	}
++
++	body := formatIssueNotificationBody(issue, comment, actorName)
++	return &structs.WebNotification{
++		Title:      truncateText(fmt.Sprintf("%s #%d", issue.Repo.FullName(), issue.Index), 100),
++		Body:       body,
++		URL:        targetURL,
++		Tag:        tag,
++		Source:     util.Iif(issue.IsPull, "pull", "issue"),
++		RepoName:   issue.Repo.FullName(),
++		IssueIndex: issue.Index,
++		ActorName:  actorName,
++		Icon:       notificationIconURL(),
++	}
++}
++
++func formatIssueNotificationBody(issue *issues_model.Issue, comment *issues_model.Comment, actorName string) string {
++	issueTitle := truncateText(issue.Title, 120)
++	if comment == nil {
++		if actorName != "" {
++			return truncateText(actorName+": "+issueTitle, 180)
++		}
++		return issueTitle
++	}
++	if strings.TrimSpace(comment.Content) != "" {
++		snippet := truncateText(comment.Content, 160)
++		if actorName != "" {
++			return truncateText(actorName+": "+snippet, 180)
++		}
++		return snippet
++	}
++
++	var action string
++	switch comment.Type {
++	case issues_model.CommentTypeClose:
++		action = "closed"
++	case issues_model.CommentTypeReopen:
++		action = "reopened"
++	case issues_model.CommentTypeMergePull:
++		action = "merged"
++	case issues_model.CommentTypeAssignees:
++		action = "updated assignees on"
++	case issues_model.CommentTypeReviewRequest:
++		action = "requested a review on"
++	case issues_model.CommentTypePullRequestPush:
++		action = "pushed commits to"
++	case issues_model.CommentTypeDismissReview:
++		action = "dismissed a review on"
++	default:
++		action = "updated"
++	}
++	if actorName != "" {
++		return truncateText(fmt.Sprintf("%s %s %s", actorName, action, issueTitle), 180)
++	}
++	return truncateText(fmt.Sprintf("%s: %s", action, issueTitle), 180)
++}
++
++func BuildRepoTransferNotificationPayload(doer *user_model.User, repo *repo_model.Repository) *structs.WebNotification {
++	if repo == nil {
++		return nil
++	}
++	var actorName string
++	if doer != nil {
++		actorName = doer.GetDisplayName()
++	}
++	body := fmt.Sprintf("Repository %s transfer requested", repo.FullName())
++	if actorName != "" {
++		body = fmt.Sprintf("%s requested to transfer %s", actorName, repo.FullName())
++	}
++	return &structs.WebNotification{
++		Title:     truncateText(repo.FullName(), 100),
++		Body:      truncateText(body, 180),
++		URL:       repo.Link(),
++		Tag:       fmt.Sprintf("repo-transfer-%d", repo.ID),
++		Source:    "repository",
++		RepoName:  repo.FullName(),
++		ActorName: actorName,
++		Icon:      notificationIconURL(),
++	}
++}
++
++func BuildTestNotificationPayload(locale translation.Locale) *structs.WebNotification {
++	return &structs.WebNotification{
++		Title:  setting.AppName,
++		Body:   locale.TrString("settings.browser_notifications.test_body"),
++		URL:    setting.AppSubURL + "/user/settings/notifications",
++		Tag:    fmt.Sprintf("test-%d", time.Now().UnixNano()),
++		Source: "test",
++		Icon:   notificationIconURL(),
++		IsTest: true,
++	}
++}
+diff --git a/services/notifications/webpush.go b/services/notifications/webpush.go
+new file mode 100644
+index 0000000000..50a0a049da
+--- /dev/null
++++ b/services/notifications/webpush.go
+@@ -0,0 +1,352 @@
++// Copyright 2026 The Gitea Authors. All rights reserved.
++// SPDX-License-Identifier: MIT
++
++package notifications
++
++import (
++	"context"
++	"crypto/ecdh"
++	"encoding/base64"
++	"errors"
++	"fmt"
++	"net/http"
++	"net/url"
++	"strings"
++	"sync"
++	"time"
++
++	activities_model "gitea.dev/models/activities"
++	"gitea.dev/modules/egress"
++	"gitea.dev/modules/graceful"
++	"gitea.dev/modules/json"
++	"gitea.dev/modules/log"
++	"gitea.dev/modules/queue"
++	"gitea.dev/modules/secret"
++	"gitea.dev/modules/setting"
++	"gitea.dev/modules/structs"
++	"gitea.dev/modules/system"
++	"gitea.dev/modules/webpush"
++	notify_service "gitea.dev/services/notify"
++)
++
++type webPushQueueItem struct {
++	UserID  int64
++	Payload structs.WebNotification
++}
++
++type webPushNotifier struct {
++	notify_service.NullNotifier
++}
++
++var (
++	webPushMu       sync.RWMutex
++	vapidPublicKey  string
++	vapidPrivateKey string
++	webPushClient   *http.Client
++	webPushQueue    *queue.WorkerPoolQueue[webPushQueueItem]
++)
++
++func InitWebPush(ctx context.Context) error {
++	if !setting.UI.Notification.EnablePushNotifications {
++		return nil
++	}
++
++	pub, priv, err := loadOrCreateVAPIDKeys(ctx)
++	if err != nil {
++		return fmt.Errorf("InitWebPush: %w", err)
++	}
++
++	policy := egress.NewSecurityPolicy("webpush")
++	client := &http.Client{
++		Timeout: 10 * time.Second,
++		Transport: &http.Transport{
++			DialContext: policy.NewDialContext(),
++			Proxy:       policy.Proxy,
++		},
++		CheckRedirect: func(*http.Request, []*http.Request) error {
++			return http.ErrUseLastResponse // prevent redirect SSRF and leaking VAPID headers
++		},
++	}
++
++	q := queue.CreateSimpleQueue(graceful.GetManager().ShutdownContext(), "webpush-notification", handleWebPushQueue)
++	if q == nil {
++		return errors.New("InitWebPush: unable to create webpush-notification queue")
++	}
++
++	webPushMu.Lock()
++	vapidPublicKey = pub
++	vapidPrivateKey = priv
++	webPushClient = client
++	webPushQueue = q
++	webPushMu.Unlock()
++
++	notify_service.RegisterNotifier(&webPushNotifier{})
++	return nil
++}
++
++func validateVAPIDKeyPair(pub, priv string) error {
++	pubBytes, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(pub, "="))
++	if err != nil || len(pubBytes) != 65 {
++		return errors.New("validateVAPIDKeyPair: invalid VAPID public key")
++	}
++	privBytes, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(priv, "="))
++	if err != nil || len(privBytes) != 32 {
++		return errors.New("validateVAPIDKeyPair: invalid VAPID private key")
++	}
++	privKey, err := ecdh.P256().NewPrivateKey(privBytes)
++	if err != nil {
++		return fmt.Errorf("validateVAPIDKeyPair: %w", err)
++	}
++	if string(privKey.PublicKey().Bytes()) != string(pubBytes) {
++		return errors.New("validateVAPIDKeyPair: VAPID public key does not match private key")
++	}
++	return nil
++}
++
++func loadOrCreateVAPIDKeys(ctx context.Context) (pub, priv string, err error) {
++	if setting.UI.Notification.VAPIDPublicKey != "" || setting.UI.Notification.VAPIDPrivateKey != "" {
++		pub = strings.TrimRight(setting.UI.Notification.VAPIDPublicKey, "=")
++		priv = strings.TrimRight(setting.UI.Notification.VAPIDPrivateKey, "=")
++		if err := validateVAPIDKeyPair(pub, priv); err != nil {
++			return "", "", fmt.Errorf("loadOrCreateVAPIDKeys: %w", err)
++		}
++		return pub, priv, nil
++	}
++
++	var state system.WebPushVAPIDState
++	if err := system.AppState.Get(ctx, &state); err != nil {
++		return "", "", fmt.Errorf("loadOrCreateVAPIDKeys: get app state: %w", err)
++	}
++	if state.PublicKey != "" && state.EncryptedPrivateKey != "" {
++		priv, err = secret.DecryptSecret(setting.SecretKey, state.EncryptedPrivateKey)
++		if err != nil {
++			return "", "", fmt.Errorf("loadOrCreateVAPIDKeys: decrypt stored key: %w", err)
++		}
++		if err := validateVAPIDKeyPair(state.PublicKey, priv); err != nil {
++			return "", "", fmt.Errorf("loadOrCreateVAPIDKeys: stored key invalid: %w", err)
++		}
++		return state.PublicKey, priv, nil
++	}
++
++	pub, priv, err = webpush.GenerateVAPIDKeys()
++	if err != nil {
++		return "", "", fmt.Errorf("loadOrCreateVAPIDKeys: %w", err)
++	}
++	encrypted, err := secret.EncryptSecret(setting.SecretKey, priv)
++	if err != nil {
++		return "", "", fmt.Errorf("loadOrCreateVAPIDKeys: encrypt key: %w", err)
++	}
++	state = system.WebPushVAPIDState{
++		PublicKey:           pub,
++		EncryptedPrivateKey: encrypted,
++	}
++	if err := system.AppState.Set(ctx, &state); err != nil {
++		return "", "", fmt.Errorf("loadOrCreateVAPIDKeys: save app state: %w", err)
++	}
++	return pub, priv, nil
++}
++
++func vapidSubject() string {
++	if setting.UI.Notification.VAPIDSubject != "" {
++		return setting.UI.Notification.VAPIDSubject
++	}
++	if setting.MailService != nil && setting.MailService.FromEmail != "" {
++		return "mailto:" + setting.MailService.FromEmail
++	}
++	if strings.HasPrefix(setting.AppURL, "https://") {
++		return setting.AppURL
++	}
++	host := "localhost"
++	if u, err := url.Parse(setting.AppURL); err == nil && u.Hostname() != "" {
++		host = u.Hostname()
++	}
++	return "mailto:noreply@" + host
++}
++
++func GetVAPIDPublicKey() string {
++	if !setting.UI.Notification.EnablePushNotifications {
++		return ""
++	}
++	webPushMu.RLock()
++	defer webPushMu.RUnlock()
++	return vapidPublicKey
++}
++
++func (n *webPushNotifier) Run() {
++	webPushMu.RLock()
++	q := webPushQueue
++	webPushMu.RUnlock()
++	if q != nil {
++		graceful.GetManager().RunWithCancel(q)
++	}
++}
++
++func (n *webPushNotifier) UserNotification(_ context.Context, userID int64, payload *structs.WebNotification) {
++	if payload == nil || !setting.UI.Notification.EnablePushNotifications {
++		return
++	}
++	webPushMu.RLock()
++	q := webPushQueue
++	webPushMu.RUnlock()
++	if q == nil {
++		return
++	}
++	if err := q.Push(webPushQueueItem{UserID: userID, Payload: *payload}); err != nil {
++		log.Error("webPushNotifier.UserNotification: push queue failed: %v", err)
++	}
++}
++
++func handleWebPushQueue(items ...webPushQueueItem) []webPushQueueItem {
++	ctx := graceful.GetManager().ShutdownContext()
++	for _, item := range items {
++		deliverWebPush(ctx, item.UserID, item.Payload)
++	}
++	return nil
++}
++
++func detectDeviceName(userAgent string) string {
++	browser := "Web Browser"
++	switch {
++	case strings.Contains(userAgent, "Edg/"):
++		browser = "Edge"
++	case strings.Contains(userAgent, "Chrome/") || strings.Contains(userAgent, "Chromium/"):
++		browser = "Chrome"
++	case strings.Contains(userAgent, "Firefox/"):
++		browser = "Firefox"
++	case strings.Contains(userAgent, "Safari/"):
++		browser = "Safari"
++	}
++
++	var osName string
++	switch {
++	case strings.Contains(userAgent, "Android"):
++		osName = "Android"
++	case strings.Contains(userAgent, "iPhone") || strings.Contains(userAgent, "iPad"):
++		osName = "iOS"
++	case strings.Contains(userAgent, "Windows"):
++		osName = "Windows"
++	case strings.Contains(userAgent, "Mac OS X") || strings.Contains(userAgent, "Macintosh"):
++		osName = "macOS"
++	case strings.Contains(userAgent, "Linux"):
++		osName = "Linux"
++	}
++
++	if osName == "" {
++		return browser
++	}
++	if browser == "Web Browser" {
++		return osName
++	}
++	return browser + " on " + osName
++}
++
++func truncateRunes(s string, maxLen int) string {
++	r := []rune(s)
++	if len(r) <= maxLen {
++		return s
++	}
++	return string(r[:maxLen])
++}
++
++func ValidateAndSaveSubscription(ctx context.Context, userID int64, endpoint, p256dh, auth, deviceName, userAgent string) (*activities_model.PushSubscription, error) {
++	sub := webpush.Subscription{
++		Endpoint: strings.TrimSpace(endpoint),
++		P256dh:   strings.TrimSpace(p256dh),
++		Auth:     strings.TrimSpace(auth),
++	}
++	if err := webpush.ValidateSubscription(sub); err != nil {
++		return nil, err
++	}
++	u, err := url.Parse(sub.Endpoint)
++	if err != nil {
++		return nil, fmt.Errorf("ValidateAndSaveSubscription: %w", err)
++	}
++	if err := egress.NewSecurityPolicy("webpush").CheckHost(u); err != nil {
++		return nil, fmt.Errorf("ValidateAndSaveSubscription: endpoint host blocked: %w", err)
++	}
++
++	userAgent = truncateRunes(strings.TrimSpace(userAgent), 512)
++	deviceName = truncateRunes(strings.TrimSpace(deviceName), 255)
++	if deviceName == "" {
++		deviceName = detectDeviceName(userAgent)
++	}
++
++	return activities_model.UpsertPushSubscription(ctx, &activities_model.PushSubscription{
++		UserID:     userID,
++		Endpoint:   sub.Endpoint,
++		P256dh:     sub.P256dh,
++		Auth:       sub.Auth,
++		DeviceName: deviceName,
++		UserAgent:  userAgent,
++	})
++}
++
++func deliverWebPush(ctx context.Context, userID int64, payload structs.WebNotification) (sent, failed int) {
++	webPushMu.RLock()
++	pub := vapidPublicKey
++	priv := vapidPrivateKey
++	client := webPushClient
++	webPushMu.RUnlock()
++	if pub == "" || priv == "" || client == nil {
++		return 0, 0
++	}
++	if !payload.IsTest && !IsBackgroundEnabled(ctx, userID) {
++		return 0, 0
++	}
++
++	subs, err := activities_model.ListPushSubscriptionsByUser(ctx, userID)
++	if err != nil {
++		log.Error("deliverWebPush: list subscriptions for user %d: %v", userID, err)
++		return 0, 0
++	}
++	if len(subs) == 0 {
++		return 0, 0
++	}
++
++	payload.ForegroundEnabled = IsForegroundEnabled(ctx, userID)
++	if payload.Icon == "" {
++		payload.Icon = notificationIconURL()
++	}
++	body, err := json.Marshal(payload)
++	if err != nil {
++		log.Error("deliverWebPush: marshal payload: %v", err)
++		return 0, 0
++	}
++
++	opts := webpush.Options{
++		VAPIDPublicKey:  pub,
++		VAPIDPrivateKey: priv,
++		Subject:         vapidSubject(),
++		Topic:           payload.Tag,
++	}
++
++	for _, sub := range subs {
++		err := webpush.Send(ctx, client, webpush.Subscription{
++			Endpoint: sub.Endpoint,
++			P256dh:   sub.P256dh,
++			Auth:     sub.Auth,
++		}, body, opts)
++		if err == nil {
++			sent++
++			continue
++		}
++		if errors.Is(err, webpush.ErrSubscriptionGone) {
++			if delErr := activities_model.DeletePushSubscriptionByEndpointHash(ctx, sub.EndpointHash); delErr != nil {
++				log.Error("deliverWebPush: delete expired subscription %s: %v", sub.EndpointHash, delErr)
++			} else {
++				log.Info("deliverWebPush: removed expired subscription %d for user %d", sub.ID, userID)
++			}
++			continue
++		}
++		failed++
++		log.Warn("deliverWebPush: send to subscription %d for user %d failed: %v", sub.ID, userID, err)
++	}
++	return sent, failed
++}
++
++func SendTestPush(ctx context.Context, userID int64, payload *structs.WebNotification) (sent, failed int) {
++	if payload == nil {
++		return 0, 0
++	}
++	return deliverWebPush(ctx, userID, *payload)
++}
+diff --git a/services/notifications/webpush_test.go b/services/notifications/webpush_test.go
+new file mode 100644
+index 0000000000..dd62ef94ed
+--- /dev/null
++++ b/services/notifications/webpush_test.go
+@@ -0,0 +1,132 @@
++// Copyright 2026 The Gitea Authors. All rights reserved.
++// SPDX-License-Identifier: MIT
++
++package notifications
++
++import (
++	"crypto/rand"
++	"encoding/base64"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++
++	activities_model "gitea.dev/models/activities"
++	"gitea.dev/models/unittest"
++	user_model "gitea.dev/models/user"
++	"gitea.dev/modules/setting"
++	"gitea.dev/modules/system"
++	"gitea.dev/modules/test"
++	"gitea.dev/modules/translation"
++	"gitea.dev/modules/webpush"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func TestMain(m *testing.M) {
++	unittest.MainTest(m)
++}
++
++func TestDetectDeviceName(t *testing.T) {
++	assert.Equal(t, "Chrome on Linux", detectDeviceName("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/130.0 Safari/537.36"))
++	assert.Equal(t, "Edge on Windows", detectDeviceName("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/130.0 Safari/537.36 Edg/130.0"))
++	assert.Equal(t, "Firefox on macOS", detectDeviceName("Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) Gecko/20100101 Firefox/131.0"))
++	assert.Equal(t, "Safari on iOS", detectDeviceName("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Safari/604.1"))
++	assert.Equal(t, "Web Browser", detectDeviceName(""))
++}
++
++func TestLoadOrCreateVAPIDKeysPersistence(t *testing.T) {
++	require.NoError(t, unittest.PrepareTestDatabase())
++	require.NoError(t, system.Init())
++	defer test.MockVariableValue(&setting.UI.Notification.VAPIDPublicKey, "")()
++	defer test.MockVariableValue(&setting.UI.Notification.VAPIDPrivateKey, "")()
++
++	pub1, priv1, err := loadOrCreateVAPIDKeys(t.Context())
++	require.NoError(t, err)
++	assert.NotEmpty(t, pub1)
++	assert.NotEmpty(t, priv1)
++
++	pub2, priv2, err := loadOrCreateVAPIDKeys(t.Context())
++	require.NoError(t, err)
++	assert.Equal(t, pub1, pub2)
++	assert.Equal(t, priv1, priv2)
++}
++
++func TestPreferencesAndPayloadAndDeliveryPruning(t *testing.T) {
++	require.NoError(t, unittest.PrepareTestDatabase())
++
++	assert.True(t, IsForegroundEnabled(t.Context(), 1))
++	assert.True(t, IsBackgroundEnabled(t.Context(), 1))
++
++	require.NoError(t, user_model.SetUserSetting(t.Context(), 1, user_model.SettingsKeyNotificationForeground, "false"))
++	require.NoError(t, user_model.SetUserSetting(t.Context(), 1, user_model.SettingsKeyNotificationBackground, "false"))
++	assert.False(t, IsForegroundEnabled(t.Context(), 1))
++	assert.False(t, IsBackgroundEnabled(t.Context(), 1))
++
++	payload := BuildIssueNotificationPayload(t.Context(), 1, 0, 2)
++	require.NotNil(t, payload)
++	assert.Contains(t, payload.Title, "#1")
++	assert.Equal(t, "issue", payload.Source)
++	assert.Equal(t, "issue-1", payload.Tag)
++	assert.NotEmpty(t, payload.URL)
++
++	testPayload := BuildTestNotificationPayload(translation.NewLocale("en-US"))
++	assert.True(t, testPayload.IsTest)
++	assert.Equal(t, "test", testPayload.Source)
++
++	pub, priv, err := webpush.GenerateVAPIDKeys()
++	require.NoError(t, err)
++	uaPub, _, err := webpush.GenerateVAPIDKeys()
++	require.NoError(t, err)
++	authBytes := make([]byte, 16)
++	_, err = rand.Read(authBytes)
++	require.NoError(t, err)
++	authB64 := base64.RawURLEncoding.EncodeToString(authBytes)
++
++	status := http.StatusCreated
++	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.WriteHeader(status)
++	}))
++	defer srv.Close()
++
++	webPushMu.Lock()
++	oldPub, oldPriv, oldClient := vapidPublicKey, vapidPrivateKey, webPushClient
++	vapidPublicKey, vapidPrivateKey, webPushClient = pub, priv, srv.Client()
++	webPushMu.Unlock()
++	defer func() {
++		webPushMu.Lock()
++		vapidPublicKey, vapidPrivateKey, webPushClient = oldPub, oldPriv, oldClient
++		webPushMu.Unlock()
++	}()
++
++	sub, err := activities_model.UpsertPushSubscription(t.Context(), &activities_model.PushSubscription{
++		UserID:     1,
++		Endpoint:   srv.URL + "/sub/1",
++		P256dh:     uaPub,
++		Auth:       authB64,
++		DeviceName: "Test Device",
++	})
++	require.NoError(t, err)
++
++	// Background disabled suppresses non-test notifications
++	sent, failed := deliverWebPush(t.Context(), 1, *payload)
++	assert.Equal(t, 0, sent)
++	assert.Equal(t, 0, failed)
++
++	// Test notifications bypass background preference
++	sent, failed = SendTestPush(t.Context(), 1, testPayload)
++	assert.Equal(t, 1, sent)
++	assert.Equal(t, 0, failed)
++
++	// HTTP 410 removes the expired subscription automatically
++	status = http.StatusGone
++	sent, failed = SendTestPush(t.Context(), 1, testPayload)
++	assert.Equal(t, 0, sent)
++	assert.Equal(t, 0, failed)
++
++	subs, err := activities_model.ListPushSubscriptionsByUser(t.Context(), 1)
++	require.NoError(t, err)
++	for _, s := range subs {
++		assert.NotEqual(t, sub.ID, s.ID)
++	}
++}
+diff --git a/services/notify/notifier.go b/services/notify/notifier.go
+index 81fd7d6e15..91bbb92d7a 100644
+--- a/services/notify/notifier.go
++++ b/services/notify/notifier.go
+@@ -91,5 +91,7 @@ type Notifier interface {
+ 
+ 	NotificationCountChange(ctx context.Context, userID int64)
+ 
++	UserNotification(ctx context.Context, userID int64, payload *api.WebNotification)
++
+ 	StopwatchChanged(ctx context.Context, user *user_model.User)
+ }
+diff --git a/services/notify/notify.go b/services/notify/notify.go
+index 0ad1d4d739..44d4c196a8 100644
+--- a/services/notify/notify.go
++++ b/services/notify/notify.go
+@@ -555,6 +555,14 @@ func NotificationCountChange(ctx context.Context, userID int64) {
+ 	}
+ }
+ 
++func UserNotification(ctx context.Context, userID int64, payload *api.WebNotification) {
++	defer recoverPanic()
++
++	for _, notifier := range notifiers {
++		notifier.UserNotification(ctx, userID, payload)
++	}
++}
++
+ // Callers must invoke this after any stopwatch start/stop/cancel so the user's connected tabs refresh.
+ func StopwatchChanged(ctx context.Context, user *user_model.User) {
+ 	defer recoverPanic()
+diff --git a/services/notify/null.go b/services/notify/null.go
+index 2045e62bb0..0cd767747a 100644
+--- a/services/notify/null.go
++++ b/services/notify/null.go
+@@ -183,4 +183,6 @@ func (*NullNotifier) WorkflowJobStatusUpdate(ctx context.Context, repo *repo_mod
+ 
+ func (*NullNotifier) NotificationCountChange(_ context.Context, _ int64) {}
+ 
++func (*NullNotifier) UserNotification(_ context.Context, _ int64, _ *api.WebNotification) {}
++
+ func (*NullNotifier) StopwatchChanged(_ context.Context, _ *user_model.User) {}
+diff --git a/services/uinotification/notify.go b/services/uinotification/notify.go
+index 1823da09e3..423335ccd9 100644
+--- a/services/uinotification/notify.go
++++ b/services/uinotification/notify.go
+@@ -5,9 +5,10 @@ package uinotification
+ 
+ import (
+ 	"context"
++	"sync"
++	"time"
+ 
+ 	activities_model "gitea.dev/models/activities"
+-	"gitea.dev/models/db"
+ 	issues_model "gitea.dev/models/issues"
+ 	repo_model "gitea.dev/models/repo"
+ 	user_model "gitea.dev/models/user"
+@@ -15,6 +16,7 @@ import (
+ 	"gitea.dev/modules/graceful"
+ 	"gitea.dev/modules/log"
+ 	"gitea.dev/modules/queue"
++	"gitea.dev/services/notifications"
+ 	notify_service "gitea.dev/services/notify"
+ )
+ 
+@@ -50,6 +52,40 @@ func NewNotifier() notify_service.Notifier {
+ 	return ns
+ }
+ 
++type dispatchKey struct {
++	userID int64
++	tag    string
++}
++
++const dispatchDedupWindow = 10 * time.Second
++
++var (
++	recentDispatchesMu sync.Mutex
++	recentDispatches   = make(map[dispatchKey]time.Time)
++)
++
++func shouldDispatchNotification(userID int64, tag string) bool {
++	if tag == "" {
++		return true
++	}
++	now := time.Now()
++	recentDispatchesMu.Lock()
++	defer recentDispatchesMu.Unlock()
++	if len(recentDispatches) > 256 {
++		for k, ts := range recentDispatches {
++			if now.Sub(ts) >= dispatchDedupWindow {
++				delete(recentDispatches, k)
++			}
++		}
++	}
++	key := dispatchKey{userID: userID, tag: tag}
++	if prev, ok := recentDispatches[key]; ok && now.Sub(prev) < dispatchDedupWindow {
++		return false
++	}
++	recentDispatches[key] = now
++	return true
++}
++
+ func handler(items ...issueNotificationOpts) []issueNotificationOpts {
+ 	ctx := graceful.GetManager().ShutdownContext()
+ 	for _, opts := range items {
+@@ -61,8 +97,15 @@ func handler(items ...issueNotificationOpts) []issueNotificationOpts {
+ 			}
+ 			continue
+ 		}
++		if len(notifiedIDs) == 0 {
++			continue
++		}
++		payload := notifications.BuildIssueNotificationPayload(ctx, opts.IssueID, opts.CommentID, opts.NotificationAuthorID)
+ 		for _, userID := range notifiedIDs {
+ 			notify_service.NotificationCountChange(ctx, userID)
++			if payload != nil && shouldDispatchNotification(userID, payload.Tag) {
++				notify_service.UserNotification(ctx, userID, payload)
++			}
+ 		}
+ 	}
+ 	return nil
+@@ -261,10 +304,16 @@ func (ns *notificationService) PullRequestReviewRequest(ctx context.Context, doe
+ }
+ 
+ func (ns *notificationService) RepoPendingTransfer(ctx context.Context, doer, newOwner *user_model.User, repo *repo_model.Repository) {
+-	err := db.WithTx(ctx, func(ctx context.Context) error {
+-		return activities_model.CreateRepoTransferNotification(ctx, doer, newOwner, repo)
+-	})
++	notifiedIDs, err := activities_model.CreateRepoTransferNotification(ctx, doer, newOwner, repo)
+ 	if err != nil {
+ 		log.Error("CreateRepoTransferNotification: %v", err)
++		return
++	}
++	payload := notifications.BuildRepoTransferNotificationPayload(doer, repo)
++	for _, userID := range notifiedIDs {
++		notify_service.NotificationCountChange(ctx, userID)
++		if payload != nil && shouldDispatchNotification(userID, payload.Tag) {
++			notify_service.UserNotification(ctx, userID, payload)
++		}
+ 	}
+ }
+diff --git a/services/user/delete.go b/services/user/delete.go
+index 05f18d1765..6ab1095f40 100644
+--- a/services/user/delete.go
++++ b/services/user/delete.go
+@@ -98,6 +98,7 @@ func deleteUser(ctx context.Context, u *user_model.User, purge bool) (err error)
+ 		&auth_model.TwoFactor{UID: u.ID},
+ 		&auth_model.WebAuthnCredential{UserID: u.ID},
+ 		&activities_model.Notification{UserID: u.ID},
++		&activities_model.PushSubscription{UserID: u.ID},
+ 		&issues_model.IssueWatch{UserID: u.ID},
+ 	); err != nil {
+ 		return fmt.Errorf("deleteBeans: %w", err)
+diff --git a/services/websocket/notification.go b/services/websocket/notification.go
+index f82ce2be5e..8ffe069da6 100644
+--- a/services/websocket/notification.go
++++ b/services/websocket/notification.go
+@@ -8,15 +8,58 @@ import (
+ 
+ 	activities_model "gitea.dev/models/activities"
+ 	"gitea.dev/models/db"
++	user_model "gitea.dev/models/user"
+ 	"gitea.dev/modules/log"
++	api "gitea.dev/modules/structs"
++	"gitea.dev/services/pubsub"
+ )
+ 
+-const eventNotificationCount = "notification-count" // keep in sync with web_src/js/types.ts
++const (
++	eventNotificationCount = "notification-count" // keep in sync with web_src/js/types.ts
++	eventNotification      = "notification"       // keep in sync with web_src/js/types.ts
++)
+ 
+ func (n *wsNotifier) NotificationCountChange(ctx context.Context, userID int64) {
+ 	publishUserEvent(userID, func() []byte { return notificationCountEvent(ctx, userID) })
+ }
+ 
++func (n *wsNotifier) UserNotification(ctx context.Context, userID int64, payload *api.WebNotification) {
++	publishUserEvent(userID, func() []byte { return userNotificationEvent(ctx, userID, payload) })
++}
++
++func PublishTestNotification(ctx context.Context, userID int64, payload *api.WebNotification) bool {
++	if payload == nil {
++		return false
++	}
++	topic := pubsub.UserTopic(userID)
++	if !pubsub.DefaultBroker.HasTopicSubscribers(topic) {
++		return false
++	}
++	event := userNotificationEvent(ctx, userID, payload)
++	if event == nil {
++		return false
++	}
++	pubsub.DefaultBroker.Publish(topic, event)
++	return true
++}
++
++func userNotificationEvent(ctx context.Context, userID int64, payload *api.WebNotification) []byte {
++	if payload == nil {
++		return nil
++	}
++	if !payload.IsTest {
++		val, err := user_model.GetUserSetting(ctx, userID, user_model.SettingsKeyNotificationForeground, "true")
++		if err != nil {
++			log.Error("websocket: get foreground notification setting for user %d: %v", userID, err)
++			return nil
++		}
++		if val == "false" {
++			return nil
++		}
++	}
++	return makeEventMessage(eventNotification, "", payload)
++}
++
+ func notificationCountEvent(ctx context.Context, userID int64) []byte {
+ 	count, err := db.Count[activities_model.Notification](ctx, activities_model.FindNotificationOptions{
+ 		UserID: userID,
+diff --git a/services/websocket/notification_test.go b/services/websocket/notification_test.go
+new file mode 100644
+index 0000000000..46b3327719
+--- /dev/null
++++ b/services/websocket/notification_test.go
+@@ -0,0 +1,28 @@
++// Copyright 2026 The Gitea Authors. All rights reserved.
++// SPDX-License-Identifier: MIT
++
++package websocket
++
++import (
++	"testing"
++
++	api "gitea.dev/modules/structs"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func TestUserNotificationEvent(t *testing.T) {
++	payload := &api.WebNotification{
++		Title:  "owner/repo #1",
++		Body:   "alice: hello",
++		URL:    "/owner/repo/issues/1",
++		Tag:    "issue-1",
++		Source: "issue",
++		IsTest: true,
++	}
++	msg := userNotificationEvent(t.Context(), 1, payload)
++	require.NotNil(t, msg)
++	assert.JSONEq(t, `{"eventType":"notification","eventData":{"title":"owner/repo #1","body":"alice: hello","url":"/owner/repo/issues/1","tag":"issue-1","source":"issue","issueIndex":0,"isTest":true,"foregroundEnabled":false}}`, string(EventForSession(msg, "sess-1")))
++	assert.Nil(t, userNotificationEvent(t.Context(), 1, nil))
++}
+diff --git a/templates/user/settings/navbar.tmpl b/templates/user/settings/navbar.tmpl
+index e6ac5af30e..40a91b2fd4 100644
+--- a/templates/user/settings/navbar.tmpl
++++ b/templates/user/settings/navbar.tmpl
+@@ -9,11 +9,9 @@
+ 			{{ctx.Locale.Tr "settings.account"}}
+ 		</a>
+ 		{{end}}
+-		{{if $.EnableNotifyMail}}
+ 		<a class="{{if .PageIsSettingsNotifications}}active {{end}}item" href="{{AppSubUrl}}/user/settings/notifications">
+ 			{{ctx.Locale.Tr "notifications"}}
+ 		</a>
+-		{{end}}
+ 		<a class="{{if .PageIsSettingsAppearance}}active {{end}}item" href="{{AppSubUrl}}/user/settings/appearance">
+ 			{{ctx.Locale.Tr "settings.appearance"}}
+ 		</a>
+diff --git a/templates/user/settings/notifications.tmpl b/templates/user/settings/notifications.tmpl
+index bcdf8de0b8..570b68438b 100644
+--- a/templates/user/settings/notifications.tmpl
++++ b/templates/user/settings/notifications.tmpl
+@@ -1,5 +1,94 @@
+ {{template "user/settings/layout_head" (dict "pageClass" "user settings")}}
+ 	<div class="user-setting-content">
++		<h4 class="ui top attached header">
++			{{ctx.Locale.Tr "settings.browser_notifications.title"}}
++		</h4>
++		<div class="ui attached segment">
++			<p>{{ctx.Locale.Tr "settings.browser_notifications.desc"}}</p>
++			<form class="ui form tw-w-full" action="{{AppSubUrl}}/user/settings/notifications/browser" method="post">
++				<div class="field">
++					<div class="ui checkbox">
++						<input name="foreground_enabled" type="checkbox" value="true" {{if .ForegroundNotificationsEnabled}}checked{{end}}>
++						<label>{{ctx.Locale.Tr "settings.browser_notifications.foreground"}}</label>
++					</div>
++					<p class="help">{{ctx.Locale.Tr "settings.browser_notifications.foreground_desc"}}</p>
++				</div>
++				{{if .PushNotificationsEnabled}}
++				<div class="field">
++					<div class="ui checkbox">
++						<input name="background_enabled" type="checkbox" value="true" {{if .BackgroundNotificationsEnabled}}checked{{end}}>
++						<label>{{ctx.Locale.Tr "settings.browser_notifications.background"}}</label>
++					</div>
++					<p class="help">{{ctx.Locale.Tr "settings.browser_notifications.background_desc"}}</p>
++				</div>
++				{{end}}
++				<div class="field">
++					<button type="submit" class="ui primary button">{{ctx.Locale.Tr "settings.browser_notifications.submit"}}</button>
++				</div>
++			</form>
++		</div>
++
++		{{if .PushNotificationsEnabled}}
++		<h4 class="ui top attached header">
++			{{ctx.Locale.Tr "settings.browser_notifications.devices_title"}}
++		</h4>
++		<div class="ui attached segment" id="browser-push-settings"
++			data-vapid-public-key="{{.VAPIDPublicKey}}"
++			data-sw-url="{{AppSubUrl}}/-/service-worker.js"
++			data-sw-scope="{{AppSubUrl}}/"
++			data-msg-status-enabled="{{ctx.Locale.Tr "settings.browser_notifications.status_enabled"}}"
++			data-msg-status-disabled="{{ctx.Locale.Tr "settings.browser_notifications.status_disabled"}}"
++			data-msg-error-insecure="{{ctx.Locale.Tr "settings.browser_notifications.error_insecure"}}"
++			data-msg-error-unsupported="{{ctx.Locale.Tr "settings.browser_notifications.error_unsupported"}}"
++			data-msg-error-denied="{{ctx.Locale.Tr "settings.browser_notifications.error_denied"}}"
++			data-msg-error-subscribe="{{ctx.Locale.Tr "settings.browser_notifications.error_subscribe"}}"
++			data-msg-error-unsubscribe="{{ctx.Locale.Tr "settings.browser_notifications.error_unsubscribe"}}"
++			data-msg-test-sent="{{ctx.Locale.Tr "settings.browser_notifications.test_sent"}}"
++			data-msg-test-none="{{ctx.Locale.Tr "settings.browser_notifications.test_none"}}"
++			data-msg-test-partial-failure="{{ctx.Locale.Tr "settings.browser_notifications.test_partial_failure"}}"
++		>
++			<p>{{ctx.Locale.Tr "settings.browser_notifications.devices_desc"}}</p>
++			<div class="ui message tw-hidden" id="push-status-message"></div>
++			<div class="ui form tw-mb-4">
++				<div class="field">
++					<label for="push-device-name">{{ctx.Locale.Tr "settings.browser_notifications.device_name"}}</label>
++					<input id="push-device-name" type="text" maxlength="255" placeholder="{{ctx.Locale.Tr "settings.browser_notifications.device_name_placeholder"}}">
++				</div>
++				<div class="flex-text-block tw-flex-wrap">
++					<button type="button" id="push-subscribe-btn" class="ui primary button">{{ctx.Locale.Tr "settings.browser_notifications.enable_device"}}</button>
++					<button type="button" id="push-unsubscribe-btn" class="ui button tw-hidden">{{ctx.Locale.Tr "settings.browser_notifications.disable_device"}}</button>
++					<button type="button" id="push-test-btn" class="ui button">{{ctx.Locale.Tr "settings.browser_notifications.test_button"}}</button>
++				</div>
++			</div>
++			<div class="flex-divided-list items-with-main">
++				{{range $sub := .PushSubscriptions}}
++					<div class="item" data-endpoint-hash="{{$sub.EndpointHash}}">
++						<div class="item-leading">
++							{{svg "octicon-device-desktop" 24}}
++						</div>
++						<div class="item-main">
++							<div class="item-title flex-text-inline">
++								<span>{{$sub.DeviceName}}</span>
++								<span class="ui tiny primary label push-current-device-badge tw-hidden">{{ctx.Locale.Tr "settings.browser_notifications.current_device"}}</span>
++							</div>
++							<div class="item-body">
++								<i>{{ctx.Locale.Tr "settings.added_on" (DateUtils.AbsoluteShort $sub.CreatedUnix)}}</i>
++							</div>
++						</div>
++						<div class="item-trailing">
++							<button type="button" class="ui red tiny button link-action" data-url="{{AppSubUrl}}/user/settings/notifications/push/delete?id={{$sub.ID}}">
++								{{ctx.Locale.Tr "remove"}}
++							</button>
++						</div>
++					</div>
++				{{else}}
++					<p class="tw-text-text-light">{{ctx.Locale.Tr "settings.browser_notifications.no_devices"}}</p>
++				{{end}}
++			</div>
++		</div>
++		{{end}}
++
++		{{if .EnableNotifyMail}}
+ 		<h4 class="ui top attached header">
+ 			{{ctx.Locale.Tr "notifications"}}
+ 		</h4>
+@@ -58,6 +147,7 @@
+ 			</div>
+ 		</div>
+ 		{{end}}
++		{{end}}
+ 	</div>
+ 
+ {{template "user/settings/layout_footer" .}}
+diff --git a/tests/integration/user_settings_test.go b/tests/integration/user_settings_test.go
+index f031701df8..0d689a6baa 100644
+--- a/tests/integration/user_settings_test.go
++++ b/tests/integration/user_settings_test.go
+@@ -4,10 +4,14 @@
+ package integration
+ 
+ import (
++	"crypto/rand"
++	"encoding/base64"
+ 	"net/http"
++	"strconv"
+ 	"strings"
+ 	"testing"
+ 
++	activities_model "gitea.dev/models/activities"
+ 	auth_model "gitea.dev/models/auth"
+ 	"gitea.dev/models/unittest"
+ 	user_model "gitea.dev/models/user"
+@@ -15,9 +19,11 @@ import (
+ 	"gitea.dev/modules/setting"
+ 	"gitea.dev/modules/test"
+ 	"gitea.dev/modules/translation"
++	"gitea.dev/modules/webpush"
+ 	"gitea.dev/tests"
+ 
+ 	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
+ )
+ 
+ func TestUserSettings(t *testing.T) {
+@@ -37,6 +43,7 @@ func TestUserSettings(t *testing.T) {
+ 	t.Run("RenameReservedUsername", testRenameReservedUsername)
+ 	t.Run("ChangeFullName", testChangeFullName)
+ 	t.Run("LocationMapLink", testUserLocationMapLink)
++	t.Run("Notifications", testUserSettingsNotifications)
+ 	t.Run("RenameUsername", testRenameUsername)
+ }
+ 
+@@ -543,3 +550,93 @@ func testUserLocationMapLink(t *testing.T) {
+ 	htmlDoc := NewHTMLParser(t, resp.Body)
+ 	AssertHTMLElement(t, htmlDoc, `a[href="https://example/foo/A%2Fb"]`, true)
+ }
++
++func testUserSettingsNotifications(t *testing.T) {
++	defer test.MockVariableValue(&setting.Service.EnableNotifyMail, false)()
++
++	session := loginUser(t, "user2")
++	resp := session.MakeRequest(t, NewRequest(t, "GET", "/user/settings/notifications"), http.StatusOK)
++	doc := NewHTMLParser(t, resp.Body)
++	AssertHTMLElement(t, doc, `form[action="/user/settings/notifications/browser"]`, true)
++	AssertHTMLElement(t, doc, `#browser-push-settings`, true)
++
++	// Service Worker endpoint must serve with root scope header and no-cache policy
++	swResp := MakeRequest(t, NewRequest(t, "GET", "/-/service-worker.js"), http.StatusOK)
++	assert.Equal(t, "/", swResp.Header().Get("Service-Worker-Allowed"))
++	assert.Equal(t, "no-cache", swResp.Header().Get("Cache-Control"))
++
++	// Save browser preferences (unchecked checkboxes -> false)
++	session.MakeRequest(t, NewRequestWithValues(t, "POST", "/user/settings/notifications/browser", map[string]string{}), http.StatusSeeOther)
++	fg, err := user_model.GetUserSetting(t.Context(), 2, user_model.SettingsKeyNotificationForeground)
++	require.NoError(t, err)
++	assert.Equal(t, "false", fg)
++	bg, err := user_model.GetUserSetting(t.Context(), 2, user_model.SettingsKeyNotificationBackground)
++	require.NoError(t, err)
++	assert.Equal(t, "false", bg)
++
++	session.MakeRequest(t, NewRequestWithValues(t, "POST", "/user/settings/notifications/browser", map[string]string{
++		"foreground_enabled": "true",
++		"background_enabled": "true",
++	}), http.StatusSeeOther)
++	fg, err = user_model.GetUserSetting(t.Context(), 2, user_model.SettingsKeyNotificationForeground)
++	require.NoError(t, err)
++	assert.Equal(t, "true", fg)
++	bg, err = user_model.GetUserSetting(t.Context(), 2, user_model.SettingsKeyNotificationBackground)
++	require.NoError(t, err)
++	assert.Equal(t, "true", bg)
++
++	// Reject non-HTTPS / invalid keys
++	session.MakeRequest(t, NewRequestWithJSON(t, "POST", "/user/settings/notifications/push/subscribe", map[string]string{
++		"endpoint": "http://fcm.googleapis.com/fcm/send/bad",
++		"p256dh":   "bad",
++		"auth":     "bad",
++	}), http.StatusBadRequest)
++
++	p256dh, _, err := webpush.GenerateVAPIDKeys()
++	require.NoError(t, err)
++	authBytes := make([]byte, 16)
++	_, err = rand.Read(authBytes)
++	require.NoError(t, err)
++	authB64 := base64.RawURLEncoding.EncodeToString(authBytes)
++	endpoint := "https://fcm.googleapis.com/fcm/send/test-token"
++
++	subResp := session.MakeRequest(t, NewRequestWithJSON(t, "POST", "/user/settings/notifications/push/subscribe", map[string]string{
++		"endpoint":   endpoint,
++		"p256dh":     p256dh,
++		"auth":       authB64,
++		"deviceName": "CI Browser",
++	}), http.StatusCreated)
++	var subData struct {
++		ID         int64  `json:"id"`
++		DeviceName string `json:"deviceName"`
++	}
++	subData = DecodeJSON(t, subResp, subData)
++	subID := subData.ID
++	assert.Equal(t, "CI Browser", subData.DeviceName)
++
++	// Another user must not be able to delete user2's subscription
++	otherSession := loginUser(t, "user4")
++	otherSession.MakeRequest(t, NewRequestWithValues(t, "POST", "/user/settings/notifications/push/delete", map[string]string{
++		"id": strconv.FormatInt(subID, 10),
++	}), http.StatusOK)
++	unittest.AssertExistsAndLoadBean(t, &activities_model.PushSubscription{ID: subID, UserID: 2})
++
++	// Unsubscribe removes user2's subscription
++	session.MakeRequest(t, NewRequestWithJSON(t, "POST", "/user/settings/notifications/push/unsubscribe", map[string]string{
++		"endpoint": endpoint,
++	}), http.StatusOK)
++	unittest.AssertNotExistsBean(t, &activities_model.PushSubscription{ID: subID})
++
++	// Re-subscribe and delete via UI endpoint
++	subResp = session.MakeRequest(t, NewRequestWithJSON(t, "POST", "/user/settings/notifications/push/subscribe", map[string]string{
++		"endpoint": endpoint,
++		"p256dh":   p256dh,
++		"auth":     authB64,
++	}), http.StatusCreated)
++	subData = DecodeJSON(t, subResp, subData)
++	subID = subData.ID
++	session.MakeRequest(t, NewRequestWithValues(t, "POST", "/user/settings/notifications/push/delete", map[string]string{
++		"id": strconv.FormatInt(subID, 10),
++	}), http.StatusOK)
++	unittest.AssertNotExistsBean(t, &activities_model.PushSubscription{ID: subID})
++}
+diff --git a/vite.config.ts b/vite.config.ts
+index 7266a027cc..b355245512 100644
+--- a/vite.config.ts
++++ b/vite.config.ts
+@@ -174,6 +174,7 @@ function reducedSourcemapPlugin(): Plugin {
+     'js/external-render-frontend.',
+     'js/external-render-helper.',
+     'js/user-events.sharedworker.',
++    'js/notifications-serviceworker.',
+   ];
+   return {
+     name: 'reduced-sourcemap',
+@@ -299,6 +300,7 @@ export default defineConfig(commonViteOpts({
+   plugins: [
+     iifePlugin('iife.ts'),
+     iifePlugin('external-render-helper.ts'),
++    iifePlugin('notifications-serviceworker.ts'),
+     viteDevServerPortPlugin(),
+     reducedSourcemapPlugin(),
+     filterCssUrlPlugin(),
+diff --git a/web_src/css/modules/toast.css b/web_src/css/modules/toast.css
+index 1113ad357b..e73c5aadba 100644
+--- a/web_src/css/modules/toast.css
++++ b/web_src/css/modules/toast.css
+@@ -119,3 +119,25 @@
+     max-width: fit-content;
+   }
+ }
++
++.toast-notification {
++  max-width: 380px;
++}
++
++.toast-notification-link,
++.toast-notification-link:hover {
++  text-decoration: none;
++}
++
++.toast-notification-title {
++  font-weight: var(--font-weight-semibold);
++  margin-bottom: 2px;
++}
++
++.toast-notification-body {
++  display: -webkit-box;
++  -webkit-line-clamp: 2;
++  -webkit-box-orient: vertical;
++  overflow: hidden;
++  font-size: 0.92em;
++}
+diff --git a/web_src/js/features/notification-push.ts b/web_src/js/features/notification-push.ts
+new file mode 100644
+index 0000000000..1d7efacf2c
+--- /dev/null
++++ b/web_src/js/features/notification-push.ts
+@@ -0,0 +1,198 @@
++import {POST} from '../modules/fetch.ts';
++import {showErrorToast, showSuccessToast, showWarningToast} from '../modules/toast.ts';
++import {toggleElem} from '../utils/dom.ts';
++import {decodeURLEncodedBase64, encodeURLEncodedBase64} from '../utils.ts';
++
++const {appSubUrl} = window.config;
++
++async function sha256Hex(text: string): Promise<string> {
++  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
++  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
++}
++
++function setStatusBanner(el: HTMLElement, text: string, level: 'info' | 'warning' | 'negative') {
++  el.classList.remove('info', 'warning', 'negative', 'tw-hidden');
++  el.classList.add(level);
++  el.textContent = text;
++}
++
++function highlightCurrentDevice(container: HTMLElement, endpointHash: string | null) {
++  for (const item of container.querySelectorAll<HTMLElement>('.item[data-endpoint-hash]')) {
++    const badge = item.querySelector('.push-current-device-badge')!;
++    toggleElem(badge, endpointHash !== null && item.getAttribute('data-endpoint-hash') === endpointHash);
++  }
++}
++
++async function getCurrentSubscription(swUrl: string, swScope: string): Promise<PushSubscription | null> {
++  const reg = await navigator.serviceWorker.getRegistration(swScope);
++  if (!reg) return null;
++  if (reg.active?.scriptURL && !reg.active.scriptURL.endsWith(swUrl)) {
++    return null;
++  }
++  return await reg.pushManager.getSubscription();
++}
++
++export function initBrowserPushSettings() {
++  const container = document.querySelector<HTMLElement>('#browser-push-settings');
++  if (!container) return;
++
++  const statusEl = container.querySelector<HTMLElement>('#push-status-message')!;
++  const deviceNameInput = container.querySelector<HTMLInputElement>('#push-device-name')!;
++  const subscribeBtn = container.querySelector<HTMLButtonElement>('#push-subscribe-btn')!;
++  const unsubscribeBtn = container.querySelector<HTMLButtonElement>('#push-unsubscribe-btn')!;
++  const testBtn = container.querySelector<HTMLButtonElement>('#push-test-btn')!;
++
++  const vapidPublicKey = container.getAttribute('data-vapid-public-key')!;
++  const swUrl = container.getAttribute('data-sw-url')!;
++  const swScope = container.getAttribute('data-sw-scope')!;
++  const msg = (name: string) => container.getAttribute(`data-msg-${name}`)!;
++
++  if (!window.isSecureContext) {
++    setStatusBanner(statusEl, msg('error-insecure'), 'warning');
++    subscribeBtn.disabled = true;
++    return;
++  }
++  if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
++    setStatusBanner(statusEl, msg('error-unsupported'), 'warning');
++    subscribeBtn.disabled = true;
++    return;
++  }
++
++  const refreshState = async () => {
++    const sub = await getCurrentSubscription(swUrl, swScope);
++    if (sub) {
++      const endpointHash = await sha256Hex(sub.endpoint);
++      const isRegisteredOnServer = Boolean(container.querySelector(`.item[data-endpoint-hash="${CSS.escape(endpointHash)}"]`));
++      if (isRegisteredOnServer) {
++        setStatusBanner(statusEl, msg('status-enabled'), 'info');
++        toggleElem(subscribeBtn, false);
++        toggleElem(unsubscribeBtn, true);
++        highlightCurrentDevice(container, endpointHash);
++        return;
++      }
++    }
++    toggleElem(subscribeBtn, true);
++    toggleElem(unsubscribeBtn, false);
++    highlightCurrentDevice(container, null);
++    if (Notification.permission === 'denied') {
++      setStatusBanner(statusEl, msg('error-denied'), 'negative');
++      subscribeBtn.disabled = true;
++    } else {
++      setStatusBanner(statusEl, msg('status-disabled'), 'info');
++      subscribeBtn.disabled = false;
++    }
++  };
++
++  refreshState();
++
++  const subscribe = async () => {
++    subscribeBtn.disabled = true;
++    try {
++      const permission = await Notification.requestPermission();
++      if (permission !== 'granted') {
++        await refreshState();
++        return;
++      }
++
++      await navigator.serviceWorker.register(swUrl, {scope: swScope});
++      const registration = await navigator.serviceWorker.ready;
++      let subscription = await registration.pushManager.getSubscription();
++      const existingKey = subscription?.options.applicationServerKey;
++      if (subscription && existingKey && encodeURLEncodedBase64(new Uint8Array(existingKey)) !== vapidPublicKey) {
++        await subscription.unsubscribe();
++        subscription = null;
++      }
++      if (!subscription) {
++        subscription = await registration.pushManager.subscribe({
++          userVisibleOnly: true,
++          applicationServerKey: new Uint8Array(decodeURLEncodedBase64(vapidPublicKey)),
++        });
++      }
++
++      const p256dh = subscription.getKey('p256dh');
++      const auth = subscription.getKey('auth');
++      if (!p256dh || !auth) {
++        throw new Error('missing push subscription keys');
++      }
++
++      const resp = await POST(`${appSubUrl}/user/settings/notifications/push/subscribe`, {
++        data: {
++          endpoint: subscription.endpoint,
++          p256dh: encodeURLEncodedBase64(new Uint8Array(p256dh)),
++          auth: encodeURLEncodedBase64(new Uint8Array(auth)),
++          deviceName: deviceNameInput.value.trim(),
++        },
++      });
++      if (!resp.ok) {
++        showErrorToast(msg('error-subscribe'));
++        return;
++      }
++      window.location.reload();
++    } catch (err) {
++      console.error('push subscribe failed', err);
++      showErrorToast(msg('error-subscribe'));
++    } finally {
++      subscribeBtn.disabled = false;
++    }
++  };
++
++  const unsubscribe = async () => {
++    unsubscribeBtn.disabled = true;
++    try {
++      const sub = await getCurrentSubscription(swUrl, swScope);
++      if (sub) {
++        const resp = await POST(`${appSubUrl}/user/settings/notifications/push/unsubscribe`, {
++          data: {endpoint: sub.endpoint},
++        });
++        if (!resp.ok) {
++          showErrorToast(msg('error-unsubscribe'));
++          return;
++        }
++        await sub.unsubscribe();
++      }
++      window.location.reload();
++    } catch (err) {
++      console.error('push unsubscribe failed', err);
++      showErrorToast(msg('error-unsubscribe'));
++    } finally {
++      unsubscribeBtn.disabled = false;
++    }
++  };
++
++  const sendTest = async () => {
++    testBtn.disabled = true;
++    try {
++      const resp = await POST(`${appSubUrl}/user/settings/notifications/push/test`);
++      if (!resp.ok) {
++        showErrorToast(window.config.i18n.error_occurred);
++        return;
++      }
++      const data = await resp.json() as {foregroundSent: boolean, pushSent: number, pushFailed: number};
++      if (data.pushFailed > 0) {
++        showWarningToast(msg('test-partial-failure').replace('%d', () => String(data.pushFailed)));
++      } else if (data.foregroundSent || data.pushSent > 0) {
++        showSuccessToast(msg('test-sent'));
++      } else {
++        showWarningToast(msg('test-none'));
++      }
++    } catch (err) {
++      console.error('push test failed', err);
++      showErrorToast(window.config.i18n.error_occurred);
++    } finally {
++      testBtn.disabled = false;
++    }
++  };
++
++  subscribeBtn.addEventListener('click', (e) => {
++    e.preventDefault();
++    subscribe();
++  });
++  unsubscribeBtn.addEventListener('click', (e) => {
++    e.preventDefault();
++    unsubscribe();
++  });
++  testBtn.addEventListener('click', (e) => {
++    e.preventDefault();
++    sendTest();
++  });
++}
+diff --git a/web_src/js/features/notification.test.ts b/web_src/js/features/notification.test.ts
+new file mode 100644
+index 0000000000..0d28eb1766
+--- /dev/null
++++ b/web_src/js/features/notification.test.ts
+@@ -0,0 +1,68 @@
++import {hideToastsAll} from '../modules/toast.ts';
++import {isSafeNotificationUrl, showForegroundNotification} from './notification.ts';
++
++afterEach(() => {
++  hideToastsAll();
++  for (const el of document.querySelectorAll('.toastify')) el.remove();
++  vi.restoreAllMocks();
++});
++
++test('isSafeNotificationUrl accepts only single-leading-slash paths', () => {
++  expect(isSafeNotificationUrl('/owner/repo/issues/1#issuecomment-2')).toBe(true);
++  expect(isSafeNotificationUrl('//evil.example/path')).toBe(false);
++  expect(isSafeNotificationUrl('https://evil.example/path')).toBe(false);
++  expect(isSafeNotificationUrl(['javascript', 'alert(1)'].join(':'))).toBe(false);
++  expect(isSafeNotificationUrl('')).toBe(false);
++});
++
++test('renders escaped foreground toast when visible and deduplicates by tag', {concurrent: false}, () => {
++  vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
++
++  showForegroundNotification({
++    title: 'owner/repo #1 <img src=x onerror=alert(1)>',
++    body: 'alice: hello <script>bad()</script>',
++    url: '/owner/repo/issues/1',
++    tag: 'test-dedup-tag',
++    source: 'issue',
++  });
++  showForegroundNotification({
++    title: 'owner/repo #1',
++    body: 'duplicate',
++    url: '/owner/repo/issues/1',
++    tag: 'test-dedup-tag',
++    source: 'issue',
++  });
++
++  const toasts = document.querySelectorAll('.toast-notification');
++  expect(toasts).toHaveLength(1);
++  const link = toasts[0].querySelector<HTMLAnchorElement>('.toast-notification-link')!;
++  expect(link.getAttribute('href')).toBe('/owner/repo/issues/1');
++  expect(toasts[0].querySelector('script')).toBeNull();
++  expect(toasts[0].querySelector('img')).toBeNull();
++  expect(toasts[0].querySelector('.toast-notification-title')!.textContent).toContain('<img src=x onerror=alert(1)>');
++  expect(toasts[0].querySelector('.toast-notification-body')!.textContent).toContain('<script>bad()</script>');
++});
++
++test('omits link for unsafe URLs and skips when tab is hidden', {concurrent: false}, () => {
++  const visSpy = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
++  showForegroundNotification({
++    title: 'Hidden',
++    body: 'Should not appear',
++    url: '/owner/repo/issues/2',
++    tag: 'hidden-tag',
++    source: 'pull',
++  });
++  expect(document.querySelectorAll('.toast-notification')).toHaveLength(0);
++
++  visSpy.mockReturnValue('visible');
++  showForegroundNotification({
++    title: 'Unsafe',
++    body: 'No link',
++    url: ['javascript', 'alert(1)'].join(':'),
++    tag: 'unsafe-url-tag',
++    source: 'repository',
++  });
++  const toast = document.querySelector('.toast-notification')!;
++  expect(toast).toBeTruthy();
++  expect(toast.querySelector('a')).toBeNull();
++});
+diff --git a/web_src/js/features/notification.ts b/web_src/js/features/notification.ts
+index 274bc66e67..39c6f14977 100644
+--- a/web_src/js/features/notification.ts
++++ b/web_src/js/features/notification.ts
+@@ -1,10 +1,63 @@
+ import {GET} from '../modules/fetch.ts';
+ import {toggleElem, createElementFromHTML} from '../utils/dom.ts';
+ import {onUserEvent} from '../modules/worker.ts';
++import {showInfoToast} from '../modules/toast.ts';
++import {html, htmlRaw} from '../utils/html.ts';
++import type {NotificationEventData} from '../types.ts';
++import type {SvgName} from '../svg.ts';
+ 
+ const {appSubUrl, notificationSettings} = window.config;
++const notificationDedupWindowMs = 10_000;
++const recentNotificationTags = new Map<string, number>();
+ let notificationSequenceNumber = 0;
+ 
++export function isSafeNotificationUrl(url: string): boolean {
++  return url.startsWith('/') && !url.startsWith('//');
++}
++
++function notificationIcon(source: string): SvgName {
++  switch (source) {
++    case 'issue':
++      return 'octicon-issue-opened';
++    case 'pull':
++      return 'octicon-git-pull-request';
++    case 'repository':
++      return 'octicon-repo';
++    default:
++      return 'octicon-bell';
++  }
++}
++
++export function showForegroundNotification(data: NotificationEventData): void {
++  if (document.visibilityState !== 'visible') return;
++  if (!data.isTest && data.tag) {
++    const now = Date.now();
++    if (recentNotificationTags.size > 64) {
++      for (const [tag, ts] of recentNotificationTags) {
++        if (now - ts >= notificationDedupWindowMs) recentNotificationTags.delete(tag);
++      }
++    }
++    const prev = recentNotificationTags.get(data.tag);
++    if (prev !== undefined && now - prev < notificationDedupWindowMs) return;
++    recentNotificationTags.set(data.tag, now);
++  }
++
++  const innerHtml = html`<div class="toast-notification-title">${data.title}</div><div class="toast-notification-body">${data.body}</div>`;
++  const contentHtml = isSafeNotificationUrl(data.url) ?
++    html`<a class="toast-notification-link muted tw-block" href="${data.url}">${htmlRaw(innerHtml)}</a>` :
++    innerHtml;
++
++  showInfoToast(contentHtml, {
++    useHtmlBody: true,
++    icon: notificationIcon(data.source),
++    gravity: 'top',
++    position: 'right',
++    duration: 6000,
++    preventDuplicates: data.tag || true,
++    className: 'toast-info toast-notification',
++  });
++}
++
+ async function receiveUpdateCount(count: number) {
+   toggleElem('.notification_count', count !== 0);
+   for (const el of document.querySelectorAll('.notification_count')) {
+@@ -26,6 +79,7 @@ export function initNotificationCount() {
+ 
+   let pollerStarted = false;
+   onUserEvent('notification-count', (msg) => { receiveUpdateCount(msg.eventData.count) }); // no await
++  onUserEvent('notification', (msg) => { showForegroundNotification(msg.eventData) });
+   onUserEvent('worker-attached', () => { updateNotificationCount(); updateNotificationTable() }); // no await
+   onUserEvent('worker-unavailable', () => {
+     if (pollerStarted) return;
+diff --git a/web_src/js/index.ts b/web_src/js/index.ts
+index 991832fb39..ef4939d600 100644
+--- a/web_src/js/index.ts
++++ b/web_src/js/index.ts
+@@ -13,6 +13,7 @@ import {initAdminUserListSearchForm} from './features/admin/users.ts';
+ import {initAdminConfigs} from './features/admin/config.ts';
+ import {initMarkupAnchors} from './markup/anchors.ts';
+ import {initNotificationCount} from './features/notification.ts';
++import {initBrowserPushSettings} from './features/notification-push.ts';
+ import {initRepoIssueContentHistory} from './features/repo-issue-content.ts';
+ import {initStopwatch} from './features/stopwatch.ts';
+ import {initRepoFileSearch} from './features/repo-findfile.ts';
+@@ -120,6 +121,7 @@ const initPerformanceTracer = callInitFunctions([
+   initDashboardRepoList,
+ 
+   initNotificationCount,
++  initBrowserPushSettings,
+ 
+   initOrgTeam,
+ 
+diff --git a/web_src/js/modules/toast.ts b/web_src/js/modules/toast.ts
+index f8aa14be35..1d157fbb2e 100644
+--- a/web_src/js/modules/toast.ts
++++ b/web_src/js/modules/toast.ts
+@@ -38,12 +38,13 @@ const levels: ToastLevels = {
+ type ToastOpts = {
+   useHtmlBody?: boolean,
+   preventDuplicates?: boolean | string,
++  icon?: SvgName,
+ } & Options;
+ 
+ type ToastifyElement = HTMLElement & {_giteaToastifyInstance?: Toast};
+ 
+ /** See https://github.com/apvarun/toastify-js#api for options */
+-function showToast(message: string, level: Intent = 'info', {gravity, position, duration, useHtmlBody, preventDuplicates = true, ...other}: ToastOpts = {}): Toast | null {
++function showToast(message: string, level: Intent = 'info', {gravity, position, duration, useHtmlBody, preventDuplicates = true, icon, ...other}: ToastOpts = {}): Toast | null {
+   const duplicateKey = preventDuplicates ? (typeof preventDuplicates === 'string' ? preventDuplicates : `${level}-${message}`) : '';
+ 
+   // prevent showing duplicate toasts with the same level and message, and give visual feedback for end users
+@@ -58,11 +59,11 @@ function showToast(message: string, level: Intent = 'info', {gravity, position,
+     }
+   }
+ 
+-  const {icon, duration: levelDuration} = levels[level];
++  const {icon: levelIcon, duration: levelDuration} = levels[level];
+   const bodyHtml = useHtmlBody ? message : htmlEscape(message);
+   const toast = Toastify({
+     text: html`
+-      <div class='toast-icon'>${svgRaw(icon)}</div>
++      <div class='toast-icon'>${svgRaw(icon ?? levelIcon)}</div>
+       <div class='toast-body'><span class="toast-duplicate-number tw-hidden">1</span>${htmlRaw(bodyHtml)}</div>
+       <button class='btn toast-close'>${svgRaw('octicon-x')}</button>
+     `,
+diff --git a/web_src/js/notifications-serviceworker.ts b/web_src/js/notifications-serviceworker.ts
+new file mode 100644
+index 0000000000..ea7ae73136
+--- /dev/null
++++ b/web_src/js/notifications-serviceworker.ts
+@@ -0,0 +1,74 @@
++import type {NotificationEventData} from './types.ts';
++
++const sw = self as unknown as ServiceWorkerGlobalScope;
++
++function resolveSameOriginUrl(rawUrl: string | undefined): string {
++  const fallback = `${sw.location.origin}/`;
++  if (!rawUrl || !URL.canParse(rawUrl, sw.location.origin)) return fallback;
++  const parsed = new URL(rawUrl, sw.location.origin);
++  if (parsed.origin !== sw.location.origin) return fallback;
++  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return fallback;
++  return parsed.href;
++}
++
++sw.addEventListener('install', () => {
++  sw.skipWaiting();
++});
++
++sw.addEventListener('activate', (event: ExtendableEvent) => {
++  event.waitUntil(sw.clients.claim());
++});
++
++sw.addEventListener('push', (event: PushEvent) => {
++  let payload: Partial<NotificationEventData> = {};
++  if (event.data) {
++    try {
++      payload = event.data.json() as Partial<NotificationEventData>;
++    } catch {
++      payload = {title: 'Gitea', body: event.data.text()};
++    }
++  }
++
++  event.waitUntil((async () => {
++    const windowClients = await sw.clients.matchAll({type: 'window', includeUncontrolled: true});
++    const hasFocusedVisibleWindow = windowClients.some((client) => client.visibilityState === 'visible' && client.focused);
++    // Safari/WebKit revokes push subscriptions after silent pushes, so always show OS notifications there.
++    const isAppleWebKit = navigator.userAgent.includes('AppleWebKit') && !/Chrome|Chromium|Edg|Firefox|OPR/.test(navigator.userAgent);
++    if (!payload.isTest && payload.foregroundEnabled !== false && hasFocusedVisibleWindow && !isAppleWebKit) {
++      return;
++    }
++
++    await sw.registration.showNotification(payload.title || 'Gitea', {
++      body: payload.body || '',
++      icon: payload.icon || undefined,
++      badge: payload.icon || undefined,
++      tag: payload.tag || undefined,
++      data: {url: payload.url || '/'},
++    });
++  })());
++});
++
++sw.addEventListener('notificationclick', (event: NotificationEvent) => {
++  event.notification.close();
++  const targetUrl = resolveSameOriginUrl((event.notification.data as {url?: string} | null)?.url);
++
++  event.waitUntil((async () => {
++    const windowClients = await sw.clients.matchAll({type: 'window', includeUncontrolled: true});
++    const exactMatch = windowClients.find((client) => client.url === targetUrl);
++    if (exactMatch) {
++      await exactMatch.focus();
++      return;
++    }
++    const existing = windowClients[0];
++    if (existing) {
++      try {
++        await existing.focus();
++        await existing.navigate(targetUrl);
++        return;
++      } catch {
++        // Fall back to opening a new window when navigate is rejected
++      }
++    }
++    await sw.clients.openWindow(targetUrl);
++  })());
++});
+diff --git a/web_src/js/svg.ts b/web_src/js/svg.ts
+index a1b926847f..abc6aef7fe 100644
+--- a/web_src/js/svg.ts
++++ b/web_src/js/svg.ts
+@@ -7,6 +7,7 @@ import giteaRunning from '../../public/assets/img/svg/gitea-running.svg';
+ import octiconArchive from '../../public/assets/img/svg/octicon-archive.svg';
+ import octiconArrowLeft from '../../public/assets/img/svg/octicon-arrow-left.svg';
+ import octiconArrowSwitch from '../../public/assets/img/svg/octicon-arrow-switch.svg';
++import octiconBell from '../../public/assets/img/svg/octicon-bell.svg';
+ import octiconBlocked from '../../public/assets/img/svg/octicon-blocked.svg';
+ import octiconBold from '../../public/assets/img/svg/octicon-bold.svg';
+ import octiconCheck from '../../public/assets/img/svg/octicon-check.svg';
+@@ -104,6 +105,7 @@ const svgs = {
+   'octicon-archive': octiconArchive,
+   'octicon-arrow-left': octiconArrowLeft,
+   'octicon-arrow-switch': octiconArrowSwitch,
++  'octicon-bell': octiconBell,
+   'octicon-blocked': octiconBlocked,
+   'octicon-bold': octiconBold,
+   'octicon-check': octiconCheck,
+diff --git a/web_src/js/types.ts b/web_src/js/types.ts
+index f279cdc53b..3c532b38db 100644
+--- a/web_src/js/types.ts
++++ b/web_src/js/types.ts
+@@ -88,14 +88,29 @@ export type StopwatchData = {
+   seconds: number,
+ };
+ 
++export type NotificationEventData = {
++  title: string,
++  body: string,
++  url: string,
++  tag: string,
++  source: string,
++  repoName?: string,
++  issueIndex?: number,
++  actorName?: string,
++  icon?: string,
++  isTest?: boolean,
++  foregroundEnabled?: boolean,
++};
++
+ // keep in sync with services/websocket
+ export type ServerUserEventMessage =
+   {eventType: 'notification-count', eventData: {count: number}} |
++  {eventType: 'notification', eventData: NotificationEventData} |
+   {eventType: 'stopwatches', eventData: Array<StopwatchData>} |
+   {eventType: 'pull-head', eventData: {pullID: number, head: string}} |
+   {eventType: 'logout'};
+ 
+-export const serverUserEventTypes = ['notification-count', 'stopwatches', 'pull-head', 'logout'] as const satisfies ReadonlyArray<ServerUserEventMessage['eventType']>;
++export const serverUserEventTypes = ['notification-count', 'notification', 'stopwatches', 'pull-head', 'logout'] as const satisfies ReadonlyArray<ServerUserEventMessage['eventType']>;
+ 
+ export type UserEventMessage = ServerUserEventMessage |
+   {eventType: 'worker-unavailable'} |
+-- 
+2.56.1
+

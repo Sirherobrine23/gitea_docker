@@ -1,7 +1,7 @@
-From 624361b245e83c6a3710f3f215819db1a8c05eb2 Mon Sep 17 00:00:00 2001
+From 62fd6b2ddf4664fcc1e8cee42a78b2d999431056 Mon Sep 17 00:00:00 2001
 From: Matheus Sampaio Queiroga <srherobrine20@gmail.com>
 Date: Thu, 16 Jul 2026 07:33:39 -0300
-Subject: [PATCH 4/9] feat: add efficient live issue updates
+Subject: [PATCH] feat: add efficient live issue updates
 
 Avoid re-rendering the complete timeline every two seconds and do not morph
 all comments when a page first opens. Use mutation invalidations for common
@@ -11,11 +11,32 @@ connection to Gitea's graceful-shutdown context.
 
 Signed-off-by: Matheus Sampaio Queiroga <srherobrine20@gmail.com>
 ---
+ routers/web/repo/issue.go                     |   7 +
+ routers/web/repo/issue_comment.go             |   4 +
+ routers/web/repo/issue_label.go               |   1 +
+ routers/web/repo/issue_live.go                | 679 ++++++++++++++++++
+ routers/web/repo/issue_live_hub.go            |  71 ++
+ routers/web/repo/issue_live_test.go           | 171 +++++
+ routers/web/web.go                            |   1 +
+ templates/repo/issue/view_content.tmpl        |  62 +-
+ .../issue/view_content/comments_live.tmpl     |   4 +
+ .../issue/view_content/issue_comment.tmpl     |  61 ++
+ web_src/js/features/comp/ReactionSelector.ts  |   3 +
+ web_src/js/features/repo-issue-live.ts        | 631 ++++++++++++++++
+ web_src/js/index.ts                           |   2 +
+ 13 files changed, 1636 insertions(+), 61 deletions(-)
+ create mode 100644 routers/web/repo/issue_live.go
+ create mode 100644 routers/web/repo/issue_live_hub.go
+ create mode 100644 routers/web/repo/issue_live_test.go
+ create mode 100644 templates/repo/issue/view_content/comments_live.tmpl
+ create mode 100644 templates/repo/issue/view_content/issue_comment.tmpl
+ create mode 100644 web_src/js/features/repo-issue-live.ts
+
 diff --git a/routers/web/repo/issue.go b/routers/web/repo/issue.go
-index d00f5d0..5cb0e3a 100644
+index 46a1854f98..47a69ce126 100644
 --- a/routers/web/repo/issue.go
 +++ b/routers/web/repo/issue.go
-@@ -293,6 +293,7 @@ func UpdateIssueTitle(ctx *context.Context) {
+@@ -263,6 +263,7 @@ func UpdateIssueTitle(ctx *context.Context) {
  		return
  	}
  
@@ -23,7 +44,7 @@ index d00f5d0..5cb0e3a 100644
  	ctx.JSON(http.StatusOK, map[string]any{
  		"title": issue.Title,
  	})
-@@ -317,6 +318,7 @@ func UpdateIssueRef(ctx *context.Context) {
+@@ -287,6 +288,7 @@ func UpdateIssueRef(ctx *context.Context) {
  		return
  	}
  
@@ -31,7 +52,7 @@ index d00f5d0..5cb0e3a 100644
  	ctx.JSON(http.StatusOK, map[string]any{
  		"ref": ref,
  	})
-@@ -366,6 +368,7 @@ func UpdateIssueContent(ctx *context.Context) {
+@@ -336,6 +338,7 @@ func UpdateIssueContent(ctx *context.Context) {
  		return
  	}
  
@@ -39,7 +60,7 @@ index d00f5d0..5cb0e3a 100644
  	ctx.JSON(http.StatusOK, map[string]any{
  		"content":        commentContentHTML(ctx, content),
  		"contentVersion": issue.ContentVersion,
-@@ -396,6 +399,7 @@ func UpdateIssueDeadline(ctx *context.Context) {
+@@ -366,6 +369,7 @@ func UpdateIssueDeadline(ctx *context.Context) {
  		return
  	}
  
@@ -47,7 +68,7 @@ index d00f5d0..5cb0e3a 100644
  	ctx.JSONRedirect("")
  }
  
-@@ -429,6 +433,7 @@ func UpdateIssueMilestone(ctx *context.Context) {
+@@ -399,6 +403,7 @@ func UpdateIssueMilestone(ctx *context.Context) {
  		}
  	}
  
@@ -55,7 +76,7 @@ index d00f5d0..5cb0e3a 100644
  	ctx.JSONOK()
  }
  
-@@ -473,6 +478,7 @@ func UpdateIssueAssignee(ctx *context.Context) {
+@@ -443,6 +448,7 @@ func UpdateIssueAssignee(ctx *context.Context) {
  			}
  		}
  	}
@@ -63,7 +84,7 @@ index d00f5d0..5cb0e3a 100644
  	ctx.JSONOK()
  }
  
-@@ -537,6 +543,7 @@ func ChangeIssueReaction(ctx *context.Context) {
+@@ -507,6 +513,7 @@ func ChangeIssueReaction(ctx *context.Context) {
  		return
  	}
  
@@ -72,10 +93,10 @@ index d00f5d0..5cb0e3a 100644
  }
  
 diff --git a/routers/web/repo/issue_comment.go b/routers/web/repo/issue_comment.go
-index 0749cd0..c60d913 100644
+index 09149ee47f..48b0951ebd 100644
 --- a/routers/web/repo/issue_comment.go
 +++ b/routers/web/repo/issue_comment.go
-@@ -144,6 +144,7 @@ func NewComment(ctx *context.Context) {
+@@ -137,6 +137,7 @@ func NewComment(ctx *context.Context) {
  		}
  	} // end if: handle close or reopen
  
@@ -83,7 +104,7 @@ index 0749cd0..c60d913 100644
  	ctx.JSONRedirect(redirect)
  }
  
-@@ -232,6 +233,7 @@ func UpdateCommentContent(ctx *context.Context) {
+@@ -225,6 +226,7 @@ func UpdateCommentContent(ctx *context.Context) {
  		}
  	}
  
@@ -91,7 +112,7 @@ index 0749cd0..c60d913 100644
  	ctx.JSON(http.StatusOK, map[string]any{
  		"content":        commentContentHTML(ctx, renderedContent),
  		"contentVersion": comment.ContentVersion,
-@@ -251,6 +253,7 @@ func DeleteComment(ctx *context.Context) {
+@@ -244,6 +246,7 @@ func DeleteComment(ctx *context.Context) {
  		return
  	}
  
@@ -99,7 +120,7 @@ index 0749cd0..c60d913 100644
  	ctx.Status(http.StatusOK)
  }
  
-@@ -300,6 +303,7 @@ func ChangeCommentReaction(ctx *context.Context) {
+@@ -293,6 +296,7 @@ func ChangeCommentReaction(ctx *context.Context) {
  		return
  	}
  
@@ -108,10 +129,10 @@ index 0749cd0..c60d913 100644
  }
  
 diff --git a/routers/web/repo/issue_label.go b/routers/web/repo/issue_label.go
-index ee4195e..2b37869 100644
+index 795e91b444..edfcc9b6d2 100644
 --- a/routers/web/repo/issue_label.go
 +++ b/routers/web/repo/issue_label.go
-@@ -238,5 +238,6 @@ func UpdateIssueLabel(ctx *context.Context) {
+@@ -239,5 +239,6 @@ func UpdateIssueLabel(ctx *context.Context) {
  		return
  	}
  
@@ -120,7 +141,7 @@ index ee4195e..2b37869 100644
  }
 diff --git a/routers/web/repo/issue_live.go b/routers/web/repo/issue_live.go
 new file mode 100644
-index 0000000..84eac13
+index 0000000000..52c0a7993a
 --- /dev/null
 +++ b/routers/web/repo/issue_live.go
 @@ -0,0 +1,679 @@
@@ -805,7 +826,7 @@ index 0000000..84eac13
 +}
 diff --git a/routers/web/repo/issue_live_hub.go b/routers/web/repo/issue_live_hub.go
 new file mode 100644
-index 0000000..ea1b467
+index 0000000000..ea1b46756e
 --- /dev/null
 +++ b/routers/web/repo/issue_live_hub.go
 @@ -0,0 +1,71 @@
@@ -882,7 +903,7 @@ index 0000000..ea1b467
 +}
 diff --git a/routers/web/repo/issue_live_test.go b/routers/web/repo/issue_live_test.go
 new file mode 100644
-index 0000000..445cec3
+index 0000000000..445cec3a70
 --- /dev/null
 +++ b/routers/web/repo/issue_live_test.go
 @@ -0,0 +1,171 @@
@@ -1058,10 +1079,10 @@ index 0000000..445cec3
 +	assert.Equal(t, "issuecomment-10", states[0].Key)
 +}
 diff --git a/routers/web/web.go b/routers/web/web.go
-index 0fa4c8b..435170b 100644
+index ac914d5fcd..c24fc9280a 100644
 --- a/routers/web/web.go
 +++ b/routers/web/web.go
-@@ -1320,6 +1320,7 @@ func registerWebRoutes(m *web.Router, webAuth *AuthMiddleware) {
+@@ -1304,6 +1304,7 @@ func registerWebRoutes(m *web.Router, webAuth *AuthMiddleware) {
  		m.Get("/posters", repo.IssuePullPosters)
  		m.Group("/{index}", func() {
  			m.Get("/info", repo.GetIssueInfo)
@@ -1070,7 +1091,7 @@ index 0fa4c8b..435170b 100644
  			m.Get("/attachments/{uuid}", repo.GetAttachment)
  			m.Group("/content-history", func() {
 diff --git a/templates/repo/issue/view_content.tmpl b/templates/repo/issue/view_content.tmpl
-index d040cc4..d83f24d 100644
+index 22976ce91f..1636b790bb 100644
 --- a/templates/repo/issue/view_content.tmpl
 +++ b/templates/repo/issue/view_content.tmpl
 @@ -1,67 +1,7 @@
@@ -1144,7 +1165,7 @@ index d040cc4..d83f24d 100644
  			<div class="timeline-item tw-hidden" id="timeline-comments-end"></div>
 diff --git a/templates/repo/issue/view_content/comments_live.tmpl b/templates/repo/issue/view_content/comments_live.tmpl
 new file mode 100644
-index 0000000..6b9a55f
+index 0000000000..6b9a55fb2a
 --- /dev/null
 +++ b/templates/repo/issue/view_content/comments_live.tmpl
 @@ -0,0 +1,4 @@
@@ -1154,7 +1175,7 @@ index 0000000..6b9a55f
 +</div>
 diff --git a/templates/repo/issue/view_content/issue_comment.tmpl b/templates/repo/issue/view_content/issue_comment.tmpl
 new file mode 100644
-index 0000000..9d07ed1
+index 0000000000..a21ce61b6c
 --- /dev/null
 +++ b/templates/repo/issue/view_content/issue_comment.tmpl
 @@ -0,0 +1,61 @@
@@ -1220,7 +1241,7 @@ index 0000000..9d07ed1
 +	</div>
 +</div>
 diff --git a/web_src/js/features/comp/ReactionSelector.ts b/web_src/js/features/comp/ReactionSelector.ts
-index d1e9537..ceadb24 100644
+index d1e9537c5d..ceadb24379 100644
 --- a/web_src/js/features/comp/ReactionSelector.ts
 +++ b/web_src/js/features/comp/ReactionSelector.ts
 @@ -3,6 +3,8 @@ import {registerGlobalEventFunc} from '../../modules/observer.ts';
@@ -1241,7 +1262,7 @@ index d1e9537..ceadb24 100644
  }
 diff --git a/web_src/js/features/repo-issue-live.ts b/web_src/js/features/repo-issue-live.ts
 new file mode 100644
-index 0000000..e985b35
+index 0000000000..e985b35cb8
 --- /dev/null
 +++ b/web_src/js/features/repo-issue-live.ts
 @@ -0,0 +1,631 @@
@@ -1877,7 +1898,7 @@ index 0000000..e985b35
 +  window.addEventListener('pageshow', () => socket.resume());
 +}
 diff --git a/web_src/js/index.ts b/web_src/js/index.ts
-index bc75b7b..a1744cb 100644
+index 25116996ed..991832fb39 100644
 --- a/web_src/js/index.ts
 +++ b/web_src/js/index.ts
 @@ -20,6 +20,7 @@ import {initMarkupContent} from './markup/content.ts';
@@ -1888,7 +1909,7 @@ index bc75b7b..a1744cb 100644
  import {initRepoEllipsisButton, initCommitStatuses, initAvatarStackPopup, initCommitFileHistoryFollowRename} from './features/repo-commit.ts';
  import {initRepoTopicBar} from './features/repo-home.ts';
  import {initAdminCommon} from './features/admin/common.ts';
-@@ -135,6 +136,7 @@ const initPerformanceTracer = callInitFunctions([
+@@ -134,6 +135,7 @@ const initPerformanceTracer = callInitFunctions([
    initRepoIssueContentHistory,
    initRepoIssueList,
    initRepoIssueFilterItemLabel,
@@ -1896,3 +1917,6 @@ index bc75b7b..a1744cb 100644
    initRepoMigration,
    initRepoMigrationStatusChecker,
    initRepoProjectsView,
+-- 
+2.56.1
+

@@ -1,7 +1,7 @@
-From 9ab3f82b90884e3011dfdea1b3df60c2944e370c Mon Sep 17 00:00:00 2001
+From 5d93bb42c3b66c36254f11d0ce8cd1a7d01b06c2 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Thu, 24 Sep 2026 18:26:29 +0000
-Subject: [PATCH 8/9] fix: stabilize issue live comment updates
+Subject: [PATCH] fix: stabilize issue live comment updates
 
 Clear the comment form's dropzone after a live submit so already submitted
 attachments are not re-sent and moved to the next comment, and restore the
@@ -32,20 +32,30 @@ Signed-off-by: Matheus Sampaio Queiroga <srherobrine20@gmail.com>
  create mode 100644 services/websocket/issue_notifier_test.go
 
 diff --git a/go.mod b/go.mod
+index 7089a77a73..09f70acdef 100644
 --- a/go.mod
 +++ b/go.mod
-@@ -101,2 +101,3 @@
+@@ -99,6 +99,7 @@ require (
+ 	gopkg.in/ini.v1 v1.68.0
+ 	modernc.org/sqlite v1.64.0
  	mvdan.cc/xurls/v2 v2.7.0
 +	sirherobrine23.com.br/Sirherobrine23/whois v0.1.0
  	xorm.io/builder v0.3.13
+ 	xorm.io/xorm v1.4.3
+ )
 diff --git a/go.sum b/go.sum
+index 115d1cee34..5c96cdb9ec 100644
 --- a/go.sum
 +++ b/go.sum
-@@ -871,2 +871,4 @@
+@@ -701,6 +701,8 @@ mvdan.cc/xurls/v2 v2.7.0 h1:+MC1BSRCKqQ4/sp0iVfpOnAHPgys2m7Zu7qhYBb+M7s=
+ mvdan.cc/xurls/v2 v2.7.0/go.mod h1:akv1erjxsNTB7I5jkwxyniHHOE3BrSe0v5gUOVLsOPo=
+ pgregory.net/rapid v0.4.2 h1:lsi9jhvZTYvzVpeG93WWgimPRmiJQfGFRNTEZh1dtY0=
+ pgregory.net/rapid v0.4.2/go.mod h1:UYpPVyjFHzYBGHIxLFoupi8vwk6rXNzRY9OMvVxFIOU=
 +sirherobrine23.com.br/Sirherobrine23/whois v0.1.0 h1:3xrfmFaewGIwdcUx3uIrvm58zNKR0/mqYp6crYyMw2Y=
 +sirherobrine23.com.br/Sirherobrine23/whois v0.1.0/go.mod h1:5mHKLa1kL2BX5pO/jLtdbtYNJICcvFe7Trc8E5mG+JY=
  xorm.io/builder v0.3.13 h1:a3jmiVVL19psGeXx8GIurTp7p0IIgqeDmwhcR6BAOAo=
  xorm.io/builder v0.3.13/go.mod h1:aUW0S9eb9VCaPohFCH3j7czOx1PMW3i1HrSzbLYGBSE=
+ xorm.io/xorm v1.4.3 h1:MwWFWzVr+/6D07qGCDhBAfABcuT0gvqY3XmTy1215BM=
 diff --git a/routers/web/repo/issue_live_hub.go b/routers/web/repo/issue_live_hub.go
 index 268efc503c..8514eaebd4 100644
 --- a/routers/web/repo/issue_live_hub.go
@@ -90,7 +100,7 @@ index c7a52a5ff1..84165510d1 100644
 +}
 diff --git a/services/websocket/issue_notifier.go b/services/websocket/issue_notifier.go
 new file mode 100644
-index 0000000000..28bce69dd4
+index 0000000000..f34c4f6d1c
 --- /dev/null
 +++ b/services/websocket/issue_notifier.go
 @@ -0,0 +1,122 @@
@@ -250,10 +260,10 @@ index 0000000000..a6516d8762
 +	assert.Len(t, refresh, 1)
 +}
 diff --git a/web_src/js/features/comp/ComboMarkdownEditor.ts b/web_src/js/features/comp/ComboMarkdownEditor.ts
-index 2e034226fa..8549127e32 100644
+index daa29e4b5e..94f74f678f 100644
 --- a/web_src/js/features/comp/ComboMarkdownEditor.ts
 +++ b/web_src/js/features/comp/ComboMarkdownEditor.ts
-@@ -212,6 +212,14 @@ export class ComboMarkdownEditor {
+@@ -210,6 +210,14 @@ export class ComboMarkdownEditor {
      this.attachedDropzoneInst.emit(DropzoneCustomEventReloadFiles);
    }
  
@@ -457,5 +467,5 @@ index 3ae436a8a1..0260746c10 100644
    }, {capture: true});
  }
 -- 
-2.55.0
+2.56.1
 

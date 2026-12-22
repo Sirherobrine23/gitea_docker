@@ -1,7 +1,7 @@
-From 7d2136e541752a89de564f92f28e627a7f67872f Mon Sep 17 00:00:00 2001
+From ef8723f5b47c82c0d05fed50188a52a95c4dc62c Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Thu, 24 Sep 2026 18:39:20 +0000
-Subject: [PATCH 9/9] fix: keep pull request state in sync with live timeline
+Subject: [PATCH] fix: keep pull request state in sync with live timeline
  updates
 
 Render the live snapshot with the same data as the regular view (resolve
@@ -12,19 +12,19 @@ timeline changes so a merged pull request doesn't keep offering to merge.
 Assisted-by: Claude Code:claude-opus-5-5
 Signed-off-by: Matheus Sampaio Queiroga <srherobrine20@gmail.com>
 ---
- routers/web/repo/issue_live.go                     |    5 +++++
- routers/web/web.go                                 |    2 +-
- .../repo/issue/view_content/pull_merge_box.tmpl    |    2 +-
- web_src/js/features/repo-issue-content.ts          |    6 ++++--
- web_src/js/features/repo-issue-live.ts             |    8 ++++++++
- web_src/js/features/repo-issue-pull.ts             |    7 +++++--
+ routers/web/repo/issue_live.go                        | 5 +++++
+ routers/web/web.go                                    | 2 +-
+ templates/repo/issue/view_content/pull_merge_box.tmpl | 2 +-
+ web_src/js/features/repo-issue-content.ts             | 6 ++++--
+ web_src/js/features/repo-issue-live.ts                | 8 ++++++++
+ web_src/js/features/repo-issue-pull.ts                | 7 +++++--
  6 files changed, 24 insertions(+), 6 deletions(-)
 
 diff --git a/routers/web/repo/issue_live.go b/routers/web/repo/issue_live.go
-index b702a483d9..4b7833b757 100644
+index 76aa0c71bd..5429a1f2a0 100644
 --- a/routers/web/repo/issue_live.go
 +++ b/routers/web/repo/issue_live.go
-@@ -150,6 +150,11 @@ func prepareIssueLiveSnapshot(ctx *context.Context) (string, error) {
+@@ -151,6 +151,11 @@ func prepareIssueLiveSnapshot(ctx *context.Context) (string, error) {
  	}
  	if issue.IsPull {
  		ctx.Data["BaseTarget"] = issue.PullRequest.BaseBranch
@@ -37,10 +37,10 @@ index b702a483d9..4b7833b757 100644
  
  	prepareIssueViewCommentsAndSidebarParticipants(ctx, issue)
 diff --git a/routers/web/web.go b/routers/web/web.go
-index 130a311a43..3db138f026 100644
+index c24fc9280a..f912b13236 100644
 --- a/routers/web/web.go
 +++ b/routers/web/web.go
-@@ -1321,7 +1321,7 @@ func registerWebRoutes(m *web.Router, webAuth *AuthMiddleware) {
+@@ -1304,7 +1304,7 @@ func registerWebRoutes(m *web.Router, webAuth *AuthMiddleware) {
  		m.Get("/posters", repo.IssuePullPosters)
  		m.Group("/{index}", func() {
  			m.Get("/info", repo.GetIssueInfo)
@@ -50,6 +50,7 @@ index 130a311a43..3db138f026 100644
  			m.Get("/attachments/{uuid}", repo.GetAttachment)
  			m.Group("/content-history", func() {
 diff --git a/templates/repo/issue/view_content/pull_merge_box.tmpl b/templates/repo/issue/view_content/pull_merge_box.tmpl
+index 755603e7de..e72175f79f 100644
 --- a/templates/repo/issue/view_content/pull_merge_box.tmpl
 +++ b/templates/repo/issue/view_content/pull_merge_box.tmpl
 @@ -3,10 +3,10 @@
@@ -65,7 +66,7 @@ diff --git a/templates/repo/issue/view_content/pull_merge_box.tmpl b/templates/r
  >
  	<div class="timeline-avatar merge-box-icon{{if $issue.PullRequest.HasMerged}} tw-bg-purple{{else if $queued}} tw-bg-yellow{{else if $mergeBoxData.IsMergeStateClean}} tw-bg-green{{end}}">{{svg (Iif $queued "octicon-git-merge-queue" "octicon-git-merge") 24}}</div>
 diff --git a/web_src/js/features/repo-issue-content.ts b/web_src/js/features/repo-issue-content.ts
-index 5194f8802f..0da9f0d048 100644
+index ce73509b99..3d7b1d9f94 100644
 --- a/web_src/js/features/repo-issue-content.ts
 +++ b/web_src/js/features/repo-issue-content.ts
 @@ -125,6 +125,7 @@ function showContentHistoryMenu(issueBaseUrl: string, elCommentItem: Element, co
@@ -127,18 +128,19 @@ index 0260746c10..3645bb04b9 100644
  }
  
 diff --git a/web_src/js/features/repo-issue-pull.ts b/web_src/js/features/repo-issue-pull.ts
+index fb794f7924..ad7a449c80 100644
 --- a/web_src/js/features/repo-issue-pull.ts
 +++ b/web_src/js/features/repo-issue-pull.ts
-@@ -3,6 +3,8 @@
- import {shouldTriggerAreYouSure} from '../modules/are-you-sure.ts';
+@@ -4,6 +4,8 @@ import {shouldTriggerAreYouSure} from '../modules/are-you-sure.ts';
  import {createTippy, getAttachedTippyInstance} from '../modules/tippy.ts';
  import {addDelegatedEventListener, createElementFromHTML, activePageTimerRefresh} from '../utils/dom.ts';
-+
-+export const pullMergeBoxReloadEvent = 'gitea-pull-merge-box-reload';
  
++export const pullMergeBoxReloadEvent = 'gitea-pull-merge-box-reload';
++
  const reloadingIntervalAttr = 'data-pull-merge-box-reloading-interval';
  
-@@ -22,6 +24,7 @@
+ // owns the merge box element across refreshes, so the user's choices survive them
+@@ -22,6 +24,7 @@ class PullMergeBox {
      addDelegatedEventListener(this.el, 'click', '[data-kind]', (toggle) => {
        toggle.setAttribute('aria-expanded', String(toggle.getAttribute('aria-expanded') !== 'true'));
      });
@@ -146,7 +148,7 @@ diff --git a/web_src/js/features/repo-issue-pull.ts b/web_src/js/features/repo-i
      await this.initContent();
      activePageTimerRefresh({
        interval: () => this.el.isConnected ? Number(this.el.getAttribute(reloadingIntervalAttr)) : 0,
-@@ -79,12 +82,12 @@
+@@ -78,12 +81,12 @@ class PullMergeBox {
    }
  
    private async refresh() {
@@ -162,5 +164,5 @@ diff --git a/web_src/js/features/repo-issue-pull.ts b/web_src/js/features/repo-i
      if (this.el.getAttribute('data-pull-merge-schedule') !== newEl.getAttribute('data-pull-merge-schedule')) {
        if (!shouldTriggerAreYouSure()) window.location.reload(); // with unsaved edits, retry on the next poll
 -- 
-2.55.0
+2.56.1
 
