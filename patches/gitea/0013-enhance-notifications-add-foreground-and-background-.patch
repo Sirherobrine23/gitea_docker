@@ -1,4 +1,4 @@
-From 2f3ed756a78d73d8c013a244caf39f4c4cf9b5d4 Mon Sep 17 00:00:00 2001
+From fa85b25a26c9e83422f2db467964988f1ef070db Mon Sep 17 00:00:00 2001
 From: Matheus Sampaio Queiroga <srherobrine20@gmail.com>
 Date: Mon, 21 Dec 2026 20:44:01 -0300
 Subject: [PATCH] enhance(notifications): add foreground and background web
@@ -64,10 +64,10 @@ Signed-off-by: Matheus Sampaio Queiroga <srherobrine20@gmail.com>
  create mode 100644 web_src/js/notifications-serviceworker.ts
 
 diff --git a/custom/conf/app.example.ini b/custom/conf/app.example.ini
-index d33bba14fb..b22e527b93 100644
+index dd21d06273..cc733ae36f 100644
 --- a/custom/conf/app.example.ini
 +++ b/custom/conf/app.example.ini
-@@ -1538,6 +1538,13 @@ LEVEL = Info
+@@ -1568,6 +1568,13 @@ LEVEL = Info
  ;MIN_TIMEOUT = 10s
  ;MAX_TIMEOUT = 60s
  ;TIMEOUT_STEP = 10s
@@ -82,10 +82,10 @@ index d33bba14fb..b22e527b93 100644
  ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
  ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 diff --git a/eslint.config.ts b/eslint.config.ts
-index fbe1966562..c603a78dba 100644
+index da579f8b5f..9105c596cd 100644
 --- a/eslint.config.ts
 +++ b/eslint.config.ts
-@@ -1256,7 +1256,7 @@ export default defineConfig([
+@@ -1158,7 +1158,7 @@ export default defineConfig([
      },
    },
    {
@@ -337,7 +337,7 @@ index 0000000000..626c650094
 +	assert.Empty(t, listUser1)
 +}
 diff --git a/models/user/setting_options.go b/models/user/setting_options.go
-index de8d96f4b7..45185d726c 100644
+index f848482783..8cf4913cb1 100644
 --- a/models/user/setting_options.go
 +++ b/models/user/setting_options.go
 @@ -28,6 +28,9 @@ const (
@@ -1034,10 +1034,10 @@ index 0000000000..f0b69dfb2e
 +	assert.NotErrorIs(t, err, ErrSubscriptionGone)
 +}
 diff --git a/options/locale/locale_en-US.json b/options/locale/locale_en-US.json
-index 4dfd838feb..931a764051 100644
+index c3701f14c2..d04766188f 100644
 --- a/options/locale/locale_en-US.json
 +++ b/options/locale/locale_en-US.json
-@@ -944,6 +944,35 @@
+@@ -949,6 +949,35 @@
    "settings.email_notifications.andyourown": "And Your Own Notifications",
    "settings.email_notifications.actions.desc": "Notifications for workflow runs on repositories set up with <a target=\"_blank\" href=\"%s\">Gitea Actions</a>.",
    "settings.email_notifications.actions.failure_only": "Only notify for failed workflow runs",
@@ -1267,7 +1267,7 @@ index 528e70da00..5868b05795 100644
 +	})
 +}
 diff --git a/routers/web/web.go b/routers/web/web.go
-index f912b13236..cdf81d39ec 100644
+index 0f3aae4a1b..97dc05b568 100644
 --- a/routers/web/web.go
 +++ b/routers/web/web.go
 @@ -265,6 +265,7 @@ func Routes() *web.Router {
@@ -1278,7 +1278,7 @@ index f912b13236..cdf81d39ec 100644
  	routes.Methods("GET, HEAD", "/avatars/*", avatarStorageHandler(setting.Avatar.Storage, "avatars", storage.Avatars))
  	routes.Methods("GET, HEAD", "/repo-avatars/*", avatarStorageHandler(setting.RepoAvatar.Storage, "repo-avatars", storage.RepoAvatars))
  	routes.Methods("GET, HEAD", "/favicon.ico", misc.StaticRedirect("/assets/img/favicon.png"))
-@@ -653,6 +654,11 @@ func registerWebRoutes(m *web.Router, webAuth *AuthMiddleware) {
+@@ -649,6 +650,11 @@ func registerWebRoutes(m *web.Router, webAuth *AuthMiddleware) {
  			m.Get("", user_setting.Notifications)
  			m.Post("/email", user_setting.NotificationsEmailPost)
  			m.Post("/actions", user_setting.NotificationsActionsEmailPost)
@@ -2226,7 +2226,7 @@ index 0000000000..46b3327719
 +	assert.Nil(t, userNotificationEvent(t.Context(), 1, nil))
 +}
 diff --git a/templates/user/settings/navbar.tmpl b/templates/user/settings/navbar.tmpl
-index e6ac5af30e..40a91b2fd4 100644
+index b189433f30..9c990b2731 100644
 --- a/templates/user/settings/navbar.tmpl
 +++ b/templates/user/settings/navbar.tmpl
 @@ -9,11 +9,9 @@
@@ -2349,15 +2349,16 @@ index bcdf8de0b8..570b68438b 100644
  
  {{template "user/settings/layout_footer" .}}
 diff --git a/tests/integration/user_settings_test.go b/tests/integration/user_settings_test.go
-index f031701df8..0d689a6baa 100644
+index 0a596b342b..f8d30f8830 100644
 --- a/tests/integration/user_settings_test.go
 +++ b/tests/integration/user_settings_test.go
-@@ -4,10 +4,14 @@
+@@ -4,11 +4,15 @@
  package integration
  
  import (
 +	"crypto/rand"
 +	"encoding/base64"
+ 	"fmt"
  	"net/http"
 +	"strconv"
  	"strings"
@@ -2367,11 +2368,13 @@ index f031701df8..0d689a6baa 100644
  	auth_model "gitea.dev/models/auth"
  	"gitea.dev/models/unittest"
  	user_model "gitea.dev/models/user"
-@@ -15,9 +19,11 @@ import (
+@@ -17,11 +21,13 @@ import (
  	"gitea.dev/modules/setting"
  	"gitea.dev/modules/test"
  	"gitea.dev/modules/translation"
 +	"gitea.dev/modules/webpush"
+ 	"gitea.dev/services/mailer"
+ 	sender_service "gitea.dev/services/mailer/sender"
  	"gitea.dev/tests"
  
  	"github.com/stretchr/testify/assert"
@@ -2379,7 +2382,7 @@ index f031701df8..0d689a6baa 100644
  )
  
  func TestUserSettings(t *testing.T) {
-@@ -37,6 +43,7 @@ func TestUserSettings(t *testing.T) {
+@@ -42,6 +48,7 @@ func TestUserSettings(t *testing.T) {
  	t.Run("RenameReservedUsername", testRenameReservedUsername)
  	t.Run("ChangeFullName", testChangeFullName)
  	t.Run("LocationMapLink", testUserLocationMapLink)
@@ -2387,7 +2390,7 @@ index f031701df8..0d689a6baa 100644
  	t.Run("RenameUsername", testRenameUsername)
  }
  
-@@ -543,3 +550,93 @@ func testUserLocationMapLink(t *testing.T) {
+@@ -599,3 +606,93 @@ func testUserLocationMapLink(t *testing.T) {
  	htmlDoc := NewHTMLParser(t, resp.Body)
  	AssertHTMLElement(t, htmlDoc, `a[href="https://example/foo/A%2Fb"]`, true)
  }
@@ -2482,7 +2485,7 @@ index f031701df8..0d689a6baa 100644
 +	unittest.AssertNotExistsBean(t, &activities_model.PushSubscription{ID: subID})
 +}
 diff --git a/vite.config.ts b/vite.config.ts
-index 7266a027cc..b355245512 100644
+index 65c2d901b8..c9c66591f1 100644
 --- a/vite.config.ts
 +++ b/vite.config.ts
 @@ -174,6 +174,7 @@ function reducedSourcemapPlugin(): Plugin {
@@ -2493,7 +2496,7 @@ index 7266a027cc..b355245512 100644
    ];
    return {
      name: 'reduced-sourcemap',
-@@ -299,6 +300,7 @@ export default defineConfig(commonViteOpts({
+@@ -300,6 +301,7 @@ export default defineConfig(commonViteOpts({
    plugins: [
      iifePlugin('iife.ts'),
      iifePlugin('external-render-helper.ts'),
@@ -2886,10 +2889,10 @@ index 274bc66e67..39c6f14977 100644
    onUserEvent('worker-unavailable', () => {
      if (pollerStarted) return;
 diff --git a/web_src/js/index.ts b/web_src/js/index.ts
-index 991832fb39..ef4939d600 100644
+index 6ac2b63c58..6dd2e10f79 100644
 --- a/web_src/js/index.ts
 +++ b/web_src/js/index.ts
-@@ -13,6 +13,7 @@ import {initAdminUserListSearchForm} from './features/admin/users.ts';
+@@ -12,6 +12,7 @@ import {initAdminUserListSearchForm} from './features/admin/users.ts';
  import {initAdminConfigs} from './features/admin/config.ts';
  import {initMarkupAnchors} from './markup/anchors.ts';
  import {initNotificationCount} from './features/notification.ts';
@@ -2897,7 +2900,7 @@ index 991832fb39..ef4939d600 100644
  import {initRepoIssueContentHistory} from './features/repo-issue-content.ts';
  import {initStopwatch} from './features/stopwatch.ts';
  import {initRepoFileSearch} from './features/repo-findfile.ts';
-@@ -120,6 +121,7 @@ const initPerformanceTracer = callInitFunctions([
+@@ -116,6 +117,7 @@ const initPerformanceTracer = callInitFunctions([
    initDashboardRepoList,
  
    initNotificationCount,
@@ -3039,10 +3042,10 @@ index a1b926847f..abc6aef7fe 100644
    'octicon-bold': octiconBold,
    'octicon-check': octiconCheck,
 diff --git a/web_src/js/types.ts b/web_src/js/types.ts
-index f279cdc53b..3c532b38db 100644
+index 31359c8263..60c4010c44 100644
 --- a/web_src/js/types.ts
 +++ b/web_src/js/types.ts
-@@ -88,14 +88,29 @@ export type StopwatchData = {
+@@ -77,14 +77,29 @@ export type StopwatchData = {
    seconds: number,
  };
  
@@ -3074,5 +3077,5 @@ index f279cdc53b..3c532b38db 100644
  export type UserEventMessage = ServerUserEventMessage |
    {eventType: 'worker-unavailable'} |
 -- 
-2.56.1
+2.98.0
 

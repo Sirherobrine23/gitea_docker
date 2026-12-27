@@ -1,0 +1,49 @@
+From 44dc92e4883f607f06cc4a6f04929584e85ba161 Mon Sep 17 00:00:00 2001
+From: Matheus Sampaio Queiroga <srherobrine20@gmail.com>
+Date: Sun, 27 Dec 2026 17:00:04 -0300
+Subject: [PATCH] fix: prepare live issue edit permissions using upstream
+ helpers
+
+Signed-off-by: Matheus Sampaio Queiroga <srherobrine20@gmail.com>
+---
+ routers/web/repo/issue_live.go | 7 ++-----
+ 1 file changed, 2 insertions(+), 5 deletions(-)
+
+diff --git a/routers/web/repo/issue_live.go b/routers/web/repo/issue_live.go
+index d2a2f4cfef..a43ee867c7 100644
+--- a/routers/web/repo/issue_live.go
++++ b/routers/web/repo/issue_live.go
+@@ -17,7 +17,6 @@ import (
+ 
+ 	issues_model "gitea.dev/models/issues"
+ 	"gitea.dev/models/unit"
+-	user_model "gitea.dev/models/user"
+ 	"gitea.dev/modules/graceful"
+ 	"gitea.dev/modules/json"
+ 	"gitea.dev/modules/log"
+@@ -26,7 +25,6 @@ import (
+ 	"gitea.dev/modules/templates"
+ 	"gitea.dev/services/context"
+ 	issue_service "gitea.dev/services/issue"
+-	user_service "gitea.dev/services/user"
+ 
+ 	"github.com/coder/websocket"
+ 	nethtml "golang.org/x/net/html"
+@@ -145,12 +143,11 @@ func prepareIssueLiveSnapshot(ctx *context.Context) (string, error) {
+ 	ctx.Data["IsAttachmentEnabled"] = setting.Attachment.Enabled
+ 	ctx.Data["AllowedIssueReactions"] = setting.UI.Reactions
+ 	ctx.Data["IsIssuePoster"] = ctx.IsSigned && issue.IsPoster(ctx.Doer.ID)
++	ctx.Data["CanEditIssue"] = issue_service.CanEditIssue(ctx.Doer, ctx.Repo.Permission, issue)
+ 	ctx.Data["HasIssuesOrPullsWritePermission"] = ctx.Repo.Permission.CanWriteIssuesOrPulls(issue.IsPull)
+ 	ctx.Data["HasProjectsWritePermission"] = ctx.Repo.Permission.CanWrite(unit.TypeProjects)
+ 	ctx.Data["IsRepoAdmin"] = ctx.IsSigned && (ctx.Repo.Permission.IsAdmin() || ctx.Doer.IsAdmin)
+-	ctx.Data["CanBlockUser"] = func(blocker, blockee *user_model.User) bool {
+-		return user_service.CanBlockUser(ctx, ctx.Doer, blocker, blockee)
+-	}
++	prepareConvContentPermissions(ctx, issue)
+ 	if issue.IsPull {
+ 		ctx.Data["BaseTarget"] = issue.PullRequest.BaseBranch
+ 		canMarkConversation, err := issues_model.CanMarkConversation(ctx, issue, ctx.Doer, ctx.Repo.Permission)
+-- 
+2.98.0
+
