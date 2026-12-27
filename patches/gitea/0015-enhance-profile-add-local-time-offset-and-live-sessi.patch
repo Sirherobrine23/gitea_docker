@@ -1,0 +1,1604 @@
+From 6f9b04176bb9e3ca3ea9a22f1a2a7f8aba37775e Mon Sep 17 00:00:00 2001
+From: Matheus Sampaio Queiroga <srherobrine20@gmail.com>
+Date: Sun, 27 Dec 2026 17:48:57 -0300
+Subject: [PATCH] enhance(profile): add local time offset and live session
+ presence
+
+Assisted-by: Antigravity:Gemini-Neon-Medium
+Signed-off-by: Matheus Sampaio Queiroga <srherobrine20@gmail.com>
+---
+ models/user/setting_options.go                |  11 +
+ modules/templates/util_avatar.go              |  38 ++
+ modules/templates/util_avatar_test.go         |  17 +
+ options/locale/locale_en-US.json              |  26 ++
+ routers/web/auth/auth.go                      |   1 +
+ routers/web/shared/user/header.go             |  10 +
+ routers/web/user/setting/profile.go           |  26 ++
+ routers/web/web.go                            |   3 +
+ routers/web/websocket/websocket.go            |  14 +-
+ services/forms/user_form.go                   |   4 +
+ services/user/presence.go                     | 439 ++++++++++++++++++
+ services/user/presence_test.go                |  88 ++++
+ templates/shared/user/profile_big_avatar.tmpl |  42 +-
+ templates/user/settings/profile.tmpl          |  61 +++
+ web_src/css/avatar.css                        |  45 ++
+ web_src/js/features/user-profile.test.ts      |  38 ++
+ web_src/js/features/user-profile.ts           | 118 +++++
+ web_src/js/features/user-settings.ts          |  46 +-
+ web_src/js/index.ts                           |   2 +
+ web_src/js/modules/worker.test.ts             |  12 +
+ web_src/js/modules/worker.ts                  |  39 +-
+ web_src/js/types.ts                           |   5 +-
+ web_src/js/user-events.sharedworker.ts        |  81 +++-
+ 23 files changed, 1134 insertions(+), 32 deletions(-)
+ create mode 100644 services/user/presence.go
+ create mode 100644 services/user/presence_test.go
+ create mode 100644 web_src/js/features/user-profile.test.ts
+ create mode 100644 web_src/js/features/user-profile.ts
+
+diff --git a/models/user/setting_options.go b/models/user/setting_options.go
+index 8cf4913cb1..04cc2ea998 100644
+--- a/models/user/setting_options.go
++++ b/models/user/setting_options.go
+@@ -39,4 +39,15 @@ const (
+ 	SettingsKeyAccountDeactivated = "account.deactivated"
+ 	SettingAccountDeactivated     = "true"
+ 	SettingAccountDeactivatedSync = "sync" // by the sync of an authentication source, which can activate it again
++
++	SettingsKeyProfileTimezone      = "profile.timezone"
++	SettingsKeyProfileShowLocalTime = "profile.show_local_time"
++	SettingsKeyProfileAvailability  = "profile.availability"
++	SettingsKeyProfileStatusMessage = "profile.status_message"
++
++	ProfileAvailabilityAuto      = "auto"
++	ProfileAvailabilityAvailable = "available"
++	ProfileAvailabilityBusy      = "busy"
++	ProfileAvailabilityAway      = "away"
++	ProfileAvailabilityInvisible = "invisible"
+ )
+diff --git a/modules/templates/util_avatar.go b/modules/templates/util_avatar.go
+index 69896df6fc..b026498c78 100644
+--- a/modules/templates/util_avatar.go
++++ b/modules/templates/util_avatar.go
+@@ -8,6 +8,7 @@ import (
+ 	"html"
+ 	"html/template"
+ 	"strconv"
++	"strings"
+ 
+ 	activities_model "gitea.dev/models/activities"
+ 	"gitea.dev/models/avatars"
+@@ -23,6 +24,13 @@ type AvatarUtils struct {
+ 	ctx context.Context
+ }
+ 
++var userPresenceStateResolver func(ctx context.Context, userID int64) string
++
++// SetUserPresenceStateResolver registers a callback used to resolve a user's presence state for avatar badges.
++func SetUserPresenceStateResolver(fn func(ctx context.Context, userID int64) string) {
++	userPresenceStateResolver = fn
++}
++
+ func NewAvatarUtils(ctx context.Context) *AvatarUtils {
+ 	return &AvatarUtils{ctx: ctx}
+ }
+@@ -35,6 +43,33 @@ func AvatarHTML(src string, size int, class, name string) template.HTML {
+ 	return template.HTML(`<img loading="lazy" alt class="` + html.EscapeString(class) + `" src="` + html.EscapeString(src) + `"` + titleAttr + ` width="` + sizeStr + `" height="` + sizeStr + `">`)
+ }
+ 
++// AvatarHTMLWithPresence wraps AvatarHTML with a corner status dot when presenceState is non-empty.
++func AvatarHTMLWithPresence(src string, size int, class, name, presenceState string) template.HTML {
++	if presenceState == "" || size > 64 {
++		return AvatarHTML(src, size, class, name)
++	}
++
++	var imgClasses, wrapClasses []string
++	sizeClass := "user-avatar-presence-sm"
++	if size >= 32 {
++		sizeClass = "user-avatar-presence-md"
++	}
++	wrapClasses = append(wrapClasses, "user-avatar-presence", sizeClass)
++
++	for field := range strings.FieldsSeq(class) {
++		if strings.HasPrefix(field, "tw-m") {
++			wrapClasses = append(wrapClasses, field)
++		} else {
++			imgClasses = append(imgClasses, field)
++		}
++	}
++
++	imgHTML := AvatarHTML(src, size, strings.Join(imgClasses, " "), name)
++	return template.HTML(`<span class="`+html.EscapeString(strings.Join(wrapClasses, " "))+`">`) +
++		imgHTML +
++		template.HTML(`<span class="user-avatar-presence-dot is-`+html.EscapeString(presenceState)+`" aria-hidden="true"></span></span>`)
++}
++
+ // Avatar renders user avatars. args: user, size (int), class (string)
+ func (au *AvatarUtils) Avatar(item any, others ...any) template.HTML {
+ 	size, class := gitea_html.ParseSizeAndClass(avatars.DefaultAvatarPixelSize, avatars.DefaultAvatarClass, others...)
+@@ -54,6 +89,9 @@ func (au *AvatarUtils) Avatar(item any, others ...any) template.HTML {
+ 	if user != nil {
+ 		src := user.AvatarLinkWithSize(au.ctx, size*setting.Avatar.RenderedSizeFactor)
+ 		if src != "" {
++			if userPresenceStateResolver != nil && user.ID > 0 && user.Type == user_model.UserTypeIndividual {
++				return AvatarHTMLWithPresence(src, size, class, user.DisplayName(), userPresenceStateResolver(au.ctx, user.ID))
++			}
+ 			return AvatarHTML(src, size, class, user.DisplayName())
+ 		}
+ 	}
+diff --git a/modules/templates/util_avatar_test.go b/modules/templates/util_avatar_test.go
+index 4cde117da8..7e12c6204e 100644
+--- a/modules/templates/util_avatar_test.go
++++ b/modules/templates/util_avatar_test.go
+@@ -19,6 +19,23 @@ func TestAvatarHTML(t *testing.T) {
+ 	assert.Equal(t, `<img loading="lazy" alt class="avatar" src="/a.png" width="20" height="20">`, string(AvatarHTML("/a.png", 20, "avatar", "")))
+ }
+ 
++func TestAvatarHTMLWithPresence(t *testing.T) {
++	plain := AvatarHTMLWithPresence("/avatar.png", 20, "ui avatar", "gitroot", "")
++	assert.Equal(t, AvatarHTML("/avatar.png", 20, "ui avatar", "gitroot"), plain)
++
++	small := string(AvatarHTMLWithPresence("/avatar.png", 20, "ui avatar tw-mr-1", "gitroot", "online"))
++	assert.Contains(t, small, `class="user-avatar-presence user-avatar-presence-sm tw-mr-1"`)
++	assert.Contains(t, small, `class="ui avatar"`)
++	assert.Contains(t, small, `class="user-avatar-presence-dot is-online"`)
++
++	medium := string(AvatarHTMLWithPresence("/avatar.png", 40, "ui avatar", "gitroot", "busy"))
++	assert.Contains(t, medium, `class="user-avatar-presence user-avatar-presence-md"`)
++	assert.Contains(t, medium, `class="user-avatar-presence-dot is-busy"`)
++
++	large := AvatarHTMLWithPresence("/avatar.png", 256, "ui avatar profile-avatar-image", "gitroot", "away")
++	assert.Equal(t, AvatarHTML("/avatar.png", 256, "ui avatar profile-avatar-image", "gitroot"), large)
++}
++
+ func TestAvatarNil(t *testing.T) {
+ 	au := NewAvatarUtils(t.Context())
+ 	want := AvatarHTML(avatars.DefaultAvatarLink(), 24, avatars.DefaultAvatarClass, "")
+diff --git a/options/locale/locale_en-US.json b/options/locale/locale_en-US.json
+index d04766188f..70d08270bb 100644
+--- a/options/locale/locale_en-US.json
++++ b/options/locale/locale_en-US.json
+@@ -630,6 +630,15 @@
+   "user.email_visibility.limited": "Your email address is visible to all authenticated users",
+   "user.email_visibility.private": "Your email address is only visible to you and administrators",
+   "user.show_on_map": "Show this place on a map",
++  "user.local_time.same_time": "same time",
++  "user.local_time.ahead": "%s ahead",
++  "user.local_time.behind": "%s behind",
++  "user.presence.online_browsing": "Online · Browsing",
++  "user.presence.available": "Available",
++  "user.presence.busy": "Busy",
++  "user.presence.away": "Away",
++  "user.presence.offline": "Offline",
++  "user.presence.browsing": "Browsing",
+   "user.settings": "User Settings",
+   "user.form.name_reserved": "The username \"%s\" is reserved.",
+   "user.form.name_pattern_not_allowed": "The pattern \"%s\" is not allowed in a username.",
+@@ -678,6 +687,23 @@
+   "settings.full_name": "Full Name",
+   "settings.website": "Website",
+   "settings.location": "Location",
++  "settings.show_local_time": "Display current local time",
++  "settings.show_local_time_desc": "Other users will see your local time and the time difference from their local time.",
++  "settings.timezone": "Time zone",
++  "settings.timezone_placeholder": "Select a time zone",
++  "settings.timezone_detect": "Use browser time zone",
++  "settings.timezone_invalid": "The selected time zone is invalid.",
++  "settings.profile_status": "Availability & Status",
++  "settings.availability": "Availability",
++  "settings.availability_desc": "Automatic reflects your live session on this server. Choose Appear offline to hide your session activity.",
++  "settings.availability_invalid": "The selected availability status is invalid.",
++  "settings.availability.auto": "Automatic (server session)",
++  "settings.availability.available": "Available",
++  "settings.availability.busy": "Busy",
++  "settings.availability.away": "Away",
++  "settings.availability.invisible": "Appear offline",
++  "settings.status_message": "Status message",
++  "settings.status_message_placeholder": "What are you working on?",
+   "settings.update_theme": "Update Theme",
+   "settings.update_profile": "Update Profile",
+   "settings.update_language": "Update Language",
+diff --git a/routers/web/auth/auth.go b/routers/web/auth/auth.go
+index 97907e32b5..e714755ecd 100644
+--- a/routers/web/auth/auth.go
++++ b/routers/web/auth/auth.go
+@@ -493,6 +493,7 @@ func HandleSignOut(ctx *context.Context) {
+ func SignOut(ctx *context.Context) {
+ 	if ctx.Doer != nil {
+ 		websocket_service.PublishLogout(ctx.Doer.ID, ctx.Session.ID())
++		user_service.ClearUserPresence(ctx.Doer.ID)
+ 	}
+ 
+ 	impersonator := audit.ImpersonatorFromContext(ctx)
+diff --git a/routers/web/shared/user/header.go b/routers/web/shared/user/header.go
+index 8e7d641056..685c44d2ce 100644
+--- a/routers/web/shared/user/header.go
++++ b/routers/web/shared/user/header.go
+@@ -6,6 +6,7 @@ package user
+ import (
+ 	"errors"
+ 	"net/url"
++	"time"
+ 
+ 	"gitea.dev/models/db"
+ 	"gitea.dev/models/organization"
+@@ -22,6 +23,7 @@ import (
+ 	"gitea.dev/modules/setting"
+ 	"gitea.dev/modules/util"
+ 	"gitea.dev/services/context"
++	user_service "gitea.dev/services/user"
+ )
+ 
+ // prepareContextForProfileBigAvatar set the context for big avatar view on the profile page
+@@ -78,6 +80,14 @@ func prepareContextForProfileBigAvatar(ctx *context.Context) error {
+ 			return err
+ 		}
+ 	}
++
++	profileSettings, err := user_service.GetProfileSettings(ctx, ctx.ContextUser.ID)
++	if err != nil {
++		return err
++	}
++	now := time.Now()
++	ctx.Data["ProfileLocalTime"] = user_service.BuildProfileLocalTime(profileSettings, now)
++	ctx.Data["ProfilePresence"] = user_service.BuildProfilePresence(ctx.ContextUser.ID, profileSettings, now)
+ 	return nil
+ }
+ 
+diff --git a/routers/web/user/setting/profile.go b/routers/web/user/setting/profile.go
+index b096965df7..8f7148af2c 100644
+--- a/routers/web/user/setting/profile.go
++++ b/routers/web/user/setting/profile.go
+@@ -47,6 +47,13 @@ func Profile(ctx *context.Context) {
+ 	ctx.Data["DisableGravatar"] = setting.Config().Picture.DisableGravatar.Value(ctx)
+ 	ctx.Data["ForceUserActivityVisibility"] = setting.Service.ForceUserActivityVisibility
+ 
++	profileSettings, err := user_service.GetProfileSettings(ctx, ctx.Doer.ID)
++	if err != nil {
++		ctx.ServerErrorAuto(err)
++		return
++	}
++	ctx.Data["ProfileSettings"] = profileSettings
++
+ 	ctx.HTML(http.StatusOK, tplSettingsProfile)
+ }
+ 
+@@ -86,6 +93,15 @@ func ProfilePost(ctx *context.Context) {
+ 		return
+ 	}
+ 
++	if err := user_service.ValidateProfileTimezone(form.Timezone); err != nil {
++		ctx.JSONErrorWithField(ctx.Tr("settings.timezone_invalid"), "Timezone")
++		return
++	}
++	if !user_service.IsValidProfileAvailability(form.Availability) {
++		ctx.JSONErrorWithField(ctx.Tr("settings.availability_invalid"), "Availability")
++		return
++	}
++
+ 	if err := user_service.UpdateUser(ctx, ctx.Doer, &user_service.UpdateOptions{
+ 		KeepEmailPrivate:    optional.Some(form.KeepEmailPrivate),
+ 		FullName:            optional.FromPtr(form.FullName),
+@@ -99,6 +115,16 @@ func ProfilePost(ctx *context.Context) {
+ 		return
+ 	}
+ 
++	if err := user_service.UpdateProfileSettings(ctx, ctx.Doer.ID, &user_service.ProfileSettings{
++		Timezone:      form.Timezone,
++		ShowLocalTime: form.ShowLocalTime,
++		Availability:  form.Availability,
++		StatusMessage: form.StatusMessage,
++	}); err != nil {
++		ctx.JSONErrorAuto(err)
++		return
++	}
++
+ 	ctx.Flash.Success(ctx.Tr("settings.update_profile_success"))
+ 	ctx.JSONRedirect(setting.AppSubURL + "/user/settings")
+ }
+diff --git a/routers/web/web.go b/routers/web/web.go
+index 97dc05b568..6bc210836e 100644
+--- a/routers/web/web.go
++++ b/routers/web/web.go
+@@ -50,6 +50,7 @@ import (
+ 	auth_service "gitea.dev/services/auth"
+ 	"gitea.dev/services/context"
+ 	"gitea.dev/services/forms"
++	user_service "gitea.dev/services/user"
+ 
+ 	chi_middleware "github.com/go-chi/chi/v5/middleware"
+ 	"github.com/go-chi/cors"
+@@ -171,6 +172,8 @@ func newWebAuthMiddleware() *AuthMiddleware {
+ 		if ctx.Doer == nil {
+ 			// ensure the session uid is deleted
+ 			_ = ctx.Session.Delete(session.KeyUID)
++		} else if !isSessionless && !ctx.IsBasicAuth {
++			user_service.RecordUserActivity(ctx.Doer.ID)
+ 		}
+ 	}
+ 	return webAuth
+diff --git a/routers/web/websocket/websocket.go b/routers/web/websocket/websocket.go
+index f3ad6d0a9e..a66673e867 100644
+--- a/routers/web/websocket/websocket.go
++++ b/routers/web/websocket/websocket.go
+@@ -14,6 +14,7 @@ import (
+ 	"gitea.dev/modules/log"
+ 	"gitea.dev/services/context"
+ 	"gitea.dev/services/pubsub"
++	user_service "gitea.dev/services/user"
+ 	websocket_service "gitea.dev/services/websocket"
+ 
+ 	gitea_ws "github.com/coder/websocket"
+@@ -58,6 +59,9 @@ func Serve(ctx *context.Context) {
+ 	}
+ 	defer conn.CloseNow() //nolint:errcheck // best-effort close
+ 
++	user_service.RecordUserWebSocketConnect(ctx.Doer.ID)
++	defer user_service.RecordUserWebSocketDisconnect(ctx.Doer.ID)
++
+ 	sessionID := ctx.Session.ID()
+ 
+ 	wsCtx, cancelConnection := gocontext.WithCancel(ctx.Req.Context())
+@@ -106,6 +110,7 @@ func Serve(ctx *context.Context) {
+ 				log.Trace("websocket: ping failed: %v", err)
+ 				return
+ 			}
++			user_service.RecordUserWebSocketPing(ctx.Doer.ID)
+ 		case brokerPayload, ok := <-ch:
+ 			if !ok {
+ 				return
+@@ -139,7 +144,14 @@ func readClientMessages(ctx gocontext.Context, cancelConnection gocontext.Cancel
+ 			continue
+ 		}
+ 		msgType, msgJSON, ok := bytes.Cut(data, []byte("\n"))
+-		if !ok || string(msgType) != "client-subscribe" {
++		if !ok {
++			continue
++		}
++		if string(msgType) == "presence-ping" {
++			user_service.RecordUserWebSocketPing(doerID)
++			continue
++		}
++		if string(msgType) != "client-subscribe" {
+ 			continue
+ 		}
+ 		var msg struct { // keep in sync with web_src/js/user-events.sharedworker.ts
+diff --git a/services/forms/user_form.go b/services/forms/user_form.go
+index 18223c2b68..f9fccf95fa 100644
+--- a/services/forms/user_form.go
++++ b/services/forms/user_form.go
+@@ -181,6 +181,10 @@ type UpdateProfileForm struct {
+ 	Description         string `binding:"MaxSize(255)"`
+ 	Visibility          structs.VisibleType
+ 	KeepActivityPrivate bool
++	Timezone            string `binding:"MaxSize(64)"`
++	ShowLocalTime       bool
++	Availability        string `binding:"MaxSize(20)"`
++	StatusMessage       string `binding:"MaxSize(80)"`
+ }
+ 
+ // UpdateLanguageForm form for updating profile
+diff --git a/services/user/presence.go b/services/user/presence.go
+new file mode 100644
+index 0000000000..fb434acb93
+--- /dev/null
++++ b/services/user/presence.go
+@@ -0,0 +1,439 @@
++// Copyright 2026 The Gitea Authors. All rights reserved.
++// SPDX-License-Identifier: MIT
++
++package user
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"strings"
++	"sync"
++	"time"
++
++	user_model "gitea.dev/models/user"
++	"gitea.dev/modules/templates"
++	"gitea.dev/modules/util"
++)
++
++func init() {
++	templates.SetUserPresenceStateResolver(GetUserPresenceState)
++}
++
++const (
++	presenceWSReconnectGrace = 5 * time.Second
++	presenceOnlineWindow     = 2 * time.Minute
++	presenceAwayWindow       = 5 * time.Minute
++	presenceActivityThrottle = 30 * time.Second
++
++	PresenceStateOnline  = "online"
++	PresenceStateBusy    = "busy"
++	PresenceStateAway    = "away"
++	PresenceStateOffline = "offline"
++)
++
++type presenceEntry struct {
++	wsConnections      int
++	wsDisconnectedAt   time.Time
++	lastSeen           time.Time
++	availabilityLoaded bool
++	availability       string
++}
++
++type presenceTracker struct {
++	mu      sync.RWMutex
++	entries map[int64]*presenceEntry
++}
++
++var defaultPresenceTracker = &presenceTracker{
++	entries: make(map[int64]*presenceEntry),
++}
++
++// ProfileSettings holds user profile timezone and presence preferences stored in user_setting.
++type ProfileSettings struct {
++	Timezone      string
++	ShowLocalTime bool
++	Availability  string
++	StatusMessage string
++}
++
++// ProfileLocalTime represents the server-rendered local time for a user's profile.
++type ProfileLocalTime struct {
++	TimeZone      string
++	FormattedTime string
++	UTCOffset     string
++}
++
++// SessionPresence describes a user's live server session state.
++type SessionPresence struct {
++	State      string
++	IsBrowsing bool
++	LastSeen   time.Time
++}
++
++// ProfilePresence is the resolved availability/presence state displayed on a user's profile.
++type ProfilePresence struct {
++	State      string
++	IsBrowsing bool
++	Message    string
++}
++
++func (p *presenceTracker) recordWebSocketConnect(userID int64, now time.Time) {
++	if userID <= 0 {
++		return
++	}
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	entry := p.entries[userID]
++	if entry == nil {
++		entry = &presenceEntry{}
++		p.entries[userID] = entry
++	}
++	entry.wsConnections++
++	entry.wsDisconnectedAt = time.Time{}
++	entry.lastSeen = now
++}
++
++func (p *presenceTracker) recordWebSocketPing(userID int64, now time.Time) {
++	if userID <= 0 {
++		return
++	}
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	entry := p.entries[userID]
++	if entry == nil || entry.wsConnections <= 0 {
++		return
++	}
++	entry.wsDisconnectedAt = time.Time{}
++	entry.lastSeen = now
++}
++
++func (p *presenceTracker) recordWebSocketDisconnect(userID int64, now time.Time) {
++	if userID <= 0 {
++		return
++	}
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	entry := p.entries[userID]
++	if entry == nil {
++		return
++	}
++	if entry.wsConnections > 0 {
++		entry.wsConnections--
++	}
++	if entry.wsConnections == 0 {
++		// Clear stale HTTP lastSeen so closing the last browser tab transitions to offline after the brief reload grace window.
++		entry.wsDisconnectedAt = now
++		entry.lastSeen = time.Time{}
++	}
++}
++
++func (p *presenceTracker) recordActivity(userID int64, now time.Time) {
++	if userID <= 0 {
++		return
++	}
++	p.mu.RLock()
++	entry := p.entries[userID]
++	if entry != nil && (entry.wsConnections > 0 || (!entry.lastSeen.IsZero() && now.Sub(entry.lastSeen) < presenceActivityThrottle)) {
++		p.mu.RUnlock()
++		return
++	}
++	p.mu.RUnlock()
++
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	entry = p.entries[userID]
++	if entry == nil {
++		entry = &presenceEntry{}
++		p.entries[userID] = entry
++	}
++	if entry.wsConnections > 0 {
++		return
++	}
++	entry.wsDisconnectedAt = time.Time{}
++	entry.lastSeen = now
++}
++
++func (p *presenceTracker) setAvailability(userID int64, availability string) {
++	if userID <= 0 {
++		return
++	}
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	entry := p.entries[userID]
++	if entry == nil {
++		entry = &presenceEntry{}
++		p.entries[userID] = entry
++	}
++	entry.availability = availability
++	entry.availabilityLoaded = true
++}
++
++func (p *presenceTracker) cachedAvailability(userID int64) (string, bool) {
++	p.mu.RLock()
++	defer p.mu.RUnlock()
++	entry := p.entries[userID]
++	if entry == nil || !entry.availabilityLoaded {
++		return "", false
++	}
++	return entry.availability, true
++}
++
++func (p *presenceTracker) clear(userID int64) {
++	if userID <= 0 {
++		return
++	}
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	entry := p.entries[userID]
++	if entry == nil {
++		return
++	}
++	if entry.wsConnections <= 0 && !entry.availabilityLoaded {
++		delete(p.entries, userID)
++		return
++	}
++	entry.wsDisconnectedAt = time.Time{}
++	entry.lastSeen = time.Time{}
++}
++
++func (p *presenceTracker) sessionPresence(userID int64, now time.Time) SessionPresence {
++	if userID <= 0 {
++		return SessionPresence{State: PresenceStateOffline}
++	}
++	p.mu.RLock()
++	entry := p.entries[userID]
++	if entry == nil {
++		p.mu.RUnlock()
++		return SessionPresence{State: PresenceStateOffline}
++	}
++	wsConns := entry.wsConnections
++	wsDisconnectedAt := entry.wsDisconnectedAt
++	lastSeen := entry.lastSeen
++	p.mu.RUnlock()
++
++	if wsConns > 0 {
++		return SessionPresence{State: PresenceStateOnline, IsBrowsing: true, LastSeen: lastSeen}
++	}
++	if !wsDisconnectedAt.IsZero() {
++		if now.Sub(wsDisconnectedAt) <= presenceWSReconnectGrace {
++			return SessionPresence{State: PresenceStateOnline, IsBrowsing: true, LastSeen: wsDisconnectedAt}
++		}
++		return SessionPresence{State: PresenceStateOffline, LastSeen: wsDisconnectedAt}
++	}
++	if !lastSeen.IsZero() {
++		elapsed := now.Sub(lastSeen)
++		if elapsed <= presenceOnlineWindow {
++			return SessionPresence{State: PresenceStateOnline, IsBrowsing: true, LastSeen: lastSeen}
++		}
++		if elapsed <= presenceAwayWindow {
++			return SessionPresence{State: PresenceStateAway, IsBrowsing: false, LastSeen: lastSeen}
++		}
++	}
++	return SessionPresence{State: PresenceStateOffline, LastSeen: lastSeen}
++}
++
++func RecordUserWebSocketConnect(userID int64) {
++	defaultPresenceTracker.recordWebSocketConnect(userID, time.Now())
++}
++
++func RecordUserWebSocketPing(userID int64) {
++	defaultPresenceTracker.recordWebSocketPing(userID, time.Now())
++}
++
++func RecordUserWebSocketDisconnect(userID int64) {
++	defaultPresenceTracker.recordWebSocketDisconnect(userID, time.Now())
++}
++
++func RecordUserActivity(userID int64) {
++	defaultPresenceTracker.recordActivity(userID, time.Now())
++}
++
++func ClearUserPresence(userID int64) {
++	defaultPresenceTracker.clear(userID)
++}
++
++func IsValidProfileAvailability(availability string) bool {
++	switch availability {
++	case "",
++		user_model.ProfileAvailabilityAuto,
++		user_model.ProfileAvailabilityAvailable,
++		user_model.ProfileAvailabilityBusy,
++		user_model.ProfileAvailabilityAway,
++		user_model.ProfileAvailabilityInvisible:
++		return true
++	default:
++		return false
++	}
++}
++
++func ValidateProfileTimezone(tz string) error {
++	tz = strings.TrimSpace(tz)
++	if tz == "" {
++		return nil
++	}
++	_, err := loadProfileTimezone(tz)
++	return err
++}
++
++func loadProfileTimezone(tz string) (*time.Location, error) {
++	tz = strings.TrimSpace(tz)
++	if tz == "" || tz == "Local" {
++		return nil, errors.New("invalid timezone")
++	}
++	return time.LoadLocation(tz)
++}
++
++func FormatUTCOffset(offsetSeconds int) string {
++	sign := "+"
++	if offsetSeconds < 0 {
++		sign = "-"
++		offsetSeconds = -offsetSeconds
++	}
++	hours := offsetSeconds / 3600
++	minutes := (offsetSeconds % 3600) / 60
++	return fmt.Sprintf("UTC %s%02d:%02d", sign, hours, minutes)
++}
++
++func GetProfileSettings(ctx context.Context, userID int64) (*ProfileSettings, error) {
++	settingsMap, err := user_model.GetSettings(ctx, userID, []string{
++		user_model.SettingsKeyProfileTimezone,
++		user_model.SettingsKeyProfileShowLocalTime,
++		user_model.SettingsKeyProfileAvailability,
++		user_model.SettingsKeyProfileStatusMessage,
++	})
++	if err != nil {
++		return nil, fmt.Errorf("GetProfileSettings: %w", err)
++	}
++
++	getVal := func(key string) string {
++		if s, ok := settingsMap[key]; ok {
++			return s.SettingValue
++		}
++		return ""
++	}
++
++	availability := getVal(user_model.SettingsKeyProfileAvailability)
++	if availability == "" || !IsValidProfileAvailability(availability) {
++		availability = user_model.ProfileAvailabilityAuto
++	}
++
++	return &ProfileSettings{
++		Timezone:      getVal(user_model.SettingsKeyProfileTimezone),
++		ShowLocalTime: getVal(user_model.SettingsKeyProfileShowLocalTime) == "true",
++		Availability:  availability,
++		StatusMessage: getVal(user_model.SettingsKeyProfileStatusMessage),
++	}, nil
++}
++
++func UpdateProfileSettings(ctx context.Context, userID int64, s *ProfileSettings) error {
++	availability := s.Availability
++	if availability == "" || !IsValidProfileAvailability(availability) {
++		availability = user_model.ProfileAvailabilityAuto
++	}
++	showLocalTime := "false"
++	if s.ShowLocalTime {
++		showLocalTime = "true"
++	}
++
++	pairs := [][2]string{
++		{user_model.SettingsKeyProfileTimezone, strings.TrimSpace(s.Timezone)},
++		{user_model.SettingsKeyProfileShowLocalTime, showLocalTime},
++		{user_model.SettingsKeyProfileAvailability, availability},
++		{user_model.SettingsKeyProfileStatusMessage, util.TruncateRunes(strings.TrimSpace(s.StatusMessage), 80)},
++	}
++	for _, pair := range pairs {
++		if err := user_model.SetUserSetting(ctx, userID, pair[0], pair[1]); err != nil {
++			return fmt.Errorf("UpdateProfileSettings: %w", err)
++		}
++	}
++	defaultPresenceTracker.setAvailability(userID, availability)
++	return nil
++}
++
++// GetUserPresenceState returns the resolved presence state ("online", "busy", "away", or "offline") for avatar badges.
++func GetUserPresenceState(ctx context.Context, userID int64) string {
++	if userID <= 0 {
++		return ""
++	}
++	availability, ok := defaultPresenceTracker.cachedAvailability(userID)
++	if !ok {
++		if ctx != nil {
++			val, err := user_model.GetUserSetting(ctx, userID, user_model.SettingsKeyProfileAvailability)
++			if err == nil {
++				if val == "" || !IsValidProfileAvailability(val) {
++					val = user_model.ProfileAvailabilityAuto
++				}
++				availability = val
++				defaultPresenceTracker.setAvailability(userID, availability)
++			}
++		}
++	}
++	return buildProfilePresenceWithTracker(defaultPresenceTracker, userID, &ProfileSettings{Availability: availability}, time.Now()).State
++}
++
++func BuildProfileLocalTime(s *ProfileSettings, now time.Time) *ProfileLocalTime {
++	if s == nil || !s.ShowLocalTime || s.Timezone == "" {
++		return nil
++	}
++	loc, err := loadProfileTimezone(s.Timezone)
++	if err != nil {
++		return nil
++	}
++	local := now.In(loc)
++	_, offset := local.Zone()
++	return &ProfileLocalTime{
++		TimeZone:      s.Timezone,
++		FormattedTime: local.Format("15:04"),
++		UTCOffset:     FormatUTCOffset(offset),
++	}
++}
++
++func BuildProfilePresence(userID int64, s *ProfileSettings, now time.Time) *ProfilePresence {
++	return buildProfilePresenceWithTracker(defaultPresenceTracker, userID, s, now)
++}
++
++func buildProfilePresenceWithTracker(tracker *presenceTracker, userID int64, s *ProfileSettings, now time.Time) *ProfilePresence {
++	availability := user_model.ProfileAvailabilityAuto
++	message := ""
++	if s != nil {
++		if s.Availability != "" && IsValidProfileAvailability(s.Availability) {
++			availability = s.Availability
++		}
++		message = s.StatusMessage
++	}
++
++	session := tracker.sessionPresence(userID, now)
++	switch availability {
++	case user_model.ProfileAvailabilityInvisible:
++		return &ProfilePresence{
++			State:      PresenceStateOffline,
++			IsBrowsing: false,
++			Message:    message,
++		}
++	case user_model.ProfileAvailabilityAvailable:
++		return &ProfilePresence{
++			State:      PresenceStateOnline,
++			IsBrowsing: session.IsBrowsing,
++			Message:    message,
++		}
++	case user_model.ProfileAvailabilityBusy:
++		return &ProfilePresence{
++			State:      PresenceStateBusy,
++			IsBrowsing: session.IsBrowsing,
++			Message:    message,
++		}
++	case user_model.ProfileAvailabilityAway:
++		return &ProfilePresence{
++			State:      PresenceStateAway,
++			IsBrowsing: session.IsBrowsing,
++			Message:    message,
++		}
++	default:
++		return &ProfilePresence{
++			State:      session.State,
++			IsBrowsing: session.IsBrowsing,
++			Message:    message,
++		}
++	}
++}
+diff --git a/services/user/presence_test.go b/services/user/presence_test.go
+new file mode 100644
+index 0000000000..8a4de3d3ae
+--- /dev/null
++++ b/services/user/presence_test.go
+@@ -0,0 +1,88 @@
++// Copyright 2026 The Gitea Authors. All rights reserved.
++// SPDX-License-Identifier: MIT
++
++package user
++
++import (
++	"testing"
++	"time"
++
++	user_model "gitea.dev/models/user"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func TestProfileTimezoneAndLocalTime(t *testing.T) {
++	require.NoError(t, ValidateProfileTimezone(""))
++	require.Error(t, ValidateProfileTimezone("Local"))
++	require.Error(t, ValidateProfileTimezone("Invalid/Timezone"))
++	require.NoError(t, ValidateProfileTimezone("America/Sao_Paulo"))
++
++	assert.Equal(t, "UTC +00:00", FormatUTCOffset(0))
++	assert.Equal(t, "UTC -03:00", FormatUTCOffset(-3*3600))
++	assert.Equal(t, "UTC +05:30", FormatUTCOffset(5*3600+30*60))
++
++	ref := time.Date(2026, 12, 27, 20, 9, 0, 0, time.UTC)
++
++	assert.Nil(t, BuildProfileLocalTime(&ProfileSettings{Timezone: "America/Sao_Paulo", ShowLocalTime: false}, ref))
++	assert.Nil(t, BuildProfileLocalTime(&ProfileSettings{Timezone: "", ShowLocalTime: true}, ref))
++
++	localTime := BuildProfileLocalTime(&ProfileSettings{Timezone: "America/Sao_Paulo", ShowLocalTime: true}, ref)
++	require.NotNil(t, localTime)
++	assert.Equal(t, "America/Sao_Paulo", localTime.TimeZone)
++	assert.Equal(t, "17:09", localTime.FormattedTime)
++	assert.Equal(t, "UTC -03:00", localTime.UTCOffset)
++}
++
++func TestProfilePresence(t *testing.T) {
++	tracker := &presenceTracker{entries: make(map[int64]*presenceEntry)}
++	base := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
++
++	// No activity yet -> offline
++	p := buildProfilePresenceWithTracker(tracker, 42, &ProfileSettings{Availability: user_model.ProfileAvailabilityAuto}, base)
++	assert.Equal(t, PresenceStateOffline, p.State)
++	assert.False(t, p.IsBrowsing)
++
++	// Active HTTP session -> online & browsing
++	tracker.recordActivity(42, base)
++	p = buildProfilePresenceWithTracker(tracker, 42, &ProfileSettings{Availability: user_model.ProfileAvailabilityAuto}, base.Add(time.Minute))
++	assert.Equal(t, PresenceStateOnline, p.State)
++	assert.True(t, p.IsBrowsing)
++
++	// Idle past online window -> away
++	p = buildProfilePresenceWithTracker(tracker, 42, &ProfileSettings{Availability: user_model.ProfileAvailabilityAuto}, base.Add(3*time.Minute))
++	assert.Equal(t, PresenceStateAway, p.State)
++	assert.False(t, p.IsBrowsing)
++
++	// Idle past away window -> offline
++	p = buildProfilePresenceWithTracker(tracker, 42, &ProfileSettings{Availability: user_model.ProfileAvailabilityAuto}, base.Add(6*time.Minute))
++	assert.Equal(t, PresenceStateOffline, p.State)
++	assert.False(t, p.IsBrowsing)
++
++	// WebSocket connection keeps user online regardless of idle time
++	tracker.recordWebSocketConnect(42, base)
++	p = buildProfilePresenceWithTracker(tracker, 42, &ProfileSettings{Availability: user_model.ProfileAvailabilityAuto}, base.Add(time.Hour))
++	assert.Equal(t, PresenceStateOnline, p.State)
++	assert.True(t, p.IsBrowsing)
++
++	// Busy override keeps browsing indicator
++	p = buildProfilePresenceWithTracker(tracker, 42, &ProfileSettings{Availability: user_model.ProfileAvailabilityBusy, StatusMessage: "In a meeting"}, base.Add(time.Hour))
++	assert.Equal(t, PresenceStateBusy, p.State)
++	assert.True(t, p.IsBrowsing)
++	assert.Equal(t, "In a meeting", p.Message)
++
++	// Invisible hides active session
++	p = buildProfilePresenceWithTracker(tracker, 42, &ProfileSettings{Availability: user_model.ProfileAvailabilityInvisible}, base.Add(time.Hour))
++	assert.Equal(t, PresenceStateOffline, p.State)
++	assert.False(t, p.IsBrowsing)
++
++	// Closing the last tab disconnects WS -> stays online briefly during reload grace, then goes offline immediately
++	disconnectAt := base.Add(time.Hour)
++	tracker.recordWebSocketDisconnect(42, disconnectAt)
++	p = buildProfilePresenceWithTracker(tracker, 42, &ProfileSettings{Availability: user_model.ProfileAvailabilityAuto}, disconnectAt.Add(2*time.Second))
++	assert.Equal(t, PresenceStateOnline, p.State)
++	p = buildProfilePresenceWithTracker(tracker, 42, &ProfileSettings{Availability: user_model.ProfileAvailabilityAuto}, disconnectAt.Add(6*time.Second))
++	assert.Equal(t, PresenceStateOffline, p.State)
++	assert.False(t, p.IsBrowsing)
++}
+diff --git a/templates/shared/user/profile_big_avatar.tmpl b/templates/shared/user/profile_big_avatar.tmpl
+index 604b3c450f..177020075a 100644
+--- a/templates/shared/user/profile_big_avatar.tmpl
++++ b/templates/shared/user/profile_big_avatar.tmpl
+@@ -36,6 +36,40 @@
+ 			{{end}}
+ 		{{end}}
+ 
++		{{$isOwnProfile := eq .SignedUserID .ContextUser.ID}}
++		{{if .ProfilePresence}}
++			<div class="item flex-text-inline">
++				{{if eq .ProfilePresence.State "online"}}
++					<span class="tw-text-green flex-text-inline">{{svg "octicon-dot-fill"}}</span>
++				{{else if eq .ProfilePresence.State "busy"}}
++					<span class="tw-text-red flex-text-inline">{{svg "octicon-dot-fill"}}</span>
++				{{else if eq .ProfilePresence.State "away"}}
++					<span class="tw-text-yellow flex-text-inline">{{svg "octicon-dot-fill"}}</span>
++				{{else}}
++					<span class="tw-text-text-light flex-text-inline">{{svg "octicon-dot-fill"}}</span>
++				{{end}}
++				<span class="tw-flex-1">
++					{{if eq .ProfilePresence.State "online"}}
++						{{if .ProfilePresence.IsBrowsing}}{{ctx.Locale.Tr "user.presence.online_browsing"}}{{else}}{{ctx.Locale.Tr "user.presence.available"}}{{end}}
++					{{else if eq .ProfilePresence.State "busy"}}
++						{{ctx.Locale.Tr "user.presence.busy"}}{{if .ProfilePresence.IsBrowsing}} · {{ctx.Locale.Tr "user.presence.browsing"}}{{end}}
++					{{else if eq .ProfilePresence.State "away"}}
++						{{ctx.Locale.Tr "user.presence.away"}}
++					{{else}}
++						{{ctx.Locale.Tr "user.presence.offline"}}
++					{{end}}
++					{{if .ProfilePresence.Message}}
++						<span class="tw-text-text-light"> · {{.ProfilePresence.Message}}</span>
++					{{end}}
++				</span>
++				{{if $isOwnProfile}}
++					<a class="flex-text-inline" href="{{AppSubUrl}}/user/settings#profile-status-settings" data-tooltip-content="{{ctx.Locale.Tr "settings.profile_status"}}">
++						{{svg "octicon-pencil" 14}}
++					</a>
++				{{end}}
++			</div>
++		{{end}}
++
+ 		{{if .ContextUser.Location}}
+ 			<div class="item flex-text-inline">
+ 				{{svg "octicon-location"}}
+@@ -48,7 +82,13 @@
+ 			</div>
+ 		{{end}}
+ 
+-		{{$isOwnProfile := eq .SignedUserID .ContextUser.ID}}
++		{{if .ProfileLocalTime}}
++			<div class="item flex-text-inline" data-global-init="initUserProfileLocalTime" data-timezone="{{.ProfileLocalTime.TimeZone}}" data-text-same-time="{{ctx.Locale.Tr "user.local_time.same_time"}}" data-text-ahead="{{ctx.Locale.Tr "user.local_time.ahead"}}" data-text-behind="{{ctx.Locale.Tr "user.local_time.behind"}}" data-tooltip-content="{{.ProfileLocalTime.TimeZone}}">
++				{{svg "octicon-clock"}}
++				<span class="tw-flex-1 user-profile-local-time-text">{{.ProfileLocalTime.FormattedTime}} ({{.ProfileLocalTime.UTCOffset}})</span>
++			</div>
++		{{end}}
++
+ 		{{if or $isOwnProfile .ShowUserEmail}}
+ 			<div class="item flex-text-inline">
+ 				{{svg "octicon-mail"}}
+diff --git a/templates/user/settings/profile.tmpl b/templates/user/settings/profile.tmpl
+index ee557bcc5b..aa821e80a6 100644
+--- a/templates/user/settings/profile.tmpl
++++ b/templates/user/settings/profile.tmpl
+@@ -41,6 +41,67 @@
+ 					<input id="location" name="location" placeholder="{{ctx.Locale.Tr "settings.location_placeholder"}}" value="{{.SignedUser.Location}}" maxlength="50">
+ 				</div>
+ 
++				<div class="divider"></div>
++
++				<div class="field" id="profile-local-time-settings">
++					<div class="ui checkbox">
++						<input id="show_local_time" name="show_local_time" type="checkbox" {{if .ProfileSettings.ShowLocalTime}}checked{{end}}>
++						<label for="show_local_time"><strong>{{ctx.Locale.Tr "settings.show_local_time"}}</strong></label>
++					</div>
++					<p class="help">{{ctx.Locale.Tr "settings.show_local_time_desc"}}</p>
++				</div>
++
++				<div class="field {{if .Err_Timezone}}error{{end}}">
++					<label for="timezone">{{ctx.Locale.Tr "settings.timezone"}}</label>
++					<div class="flex-text-block">
++						<div class="ui search selection dropdown tw-flex-1" id="profile-timezone-dropdown" data-initial-timezone="{{.ProfileSettings.Timezone}}">
++							<input type="hidden" id="timezone" name="timezone" value="{{.ProfileSettings.Timezone}}">
++							{{svg "octicon-triangle-down" 14 "dropdown icon"}}
++							<div class="default text">{{ctx.Locale.Tr "settings.timezone_placeholder"}}</div>
++							<div class="menu">
++								{{if .ProfileSettings.Timezone}}
++									<div class="item" data-value="{{.ProfileSettings.Timezone}}">{{.ProfileSettings.Timezone}}</div>
++								{{end}}
++							</div>
++						</div>
++						<button type="button" class="ui basic button" id="detect-timezone-button">{{ctx.Locale.Tr "settings.timezone_detect"}}</button>
++					</div>
++				</div>
++
++				<div class="divider"></div>
++
++				<div class="field" id="profile-status-settings">
++					<label><strong>{{ctx.Locale.Tr "settings.profile_status"}}</strong></label>
++				</div>
++
++				<div class="inline field {{if .Err_Availability}}error{{end}}">
++					<span class="inline field"><label for="availability">{{ctx.Locale.Tr "settings.availability"}}</label></span>
++					<div class="ui selection dropdown">
++						<input type="hidden" id="availability" name="availability" value="{{.ProfileSettings.Availability}}">
++						<div class="text">
++							{{if eq .ProfileSettings.Availability "available"}}{{ctx.Locale.Tr "settings.availability.available"}}
++							{{else if eq .ProfileSettings.Availability "busy"}}{{ctx.Locale.Tr "settings.availability.busy"}}
++							{{else if eq .ProfileSettings.Availability "away"}}{{ctx.Locale.Tr "settings.availability.away"}}
++							{{else if eq .ProfileSettings.Availability "invisible"}}{{ctx.Locale.Tr "settings.availability.invisible"}}
++							{{else}}{{ctx.Locale.Tr "settings.availability.auto"}}{{end}}
++						</div>
++						{{svg "octicon-triangle-down" 14 "dropdown icon"}}
++						<div class="menu">
++							<div class="item" data-value="auto">{{ctx.Locale.Tr "settings.availability.auto"}}</div>
++							<div class="item" data-value="available">{{ctx.Locale.Tr "settings.availability.available"}}</div>
++							<div class="item" data-value="busy">{{ctx.Locale.Tr "settings.availability.busy"}}</div>
++							<div class="item" data-value="away">{{ctx.Locale.Tr "settings.availability.away"}}</div>
++							<div class="item" data-value="invisible">{{ctx.Locale.Tr "settings.availability.invisible"}}</div>
++						</div>
++					</div>
++					<p class="help">{{ctx.Locale.Tr "settings.availability_desc"}}</p>
++				</div>
++
++				<div class="field {{if .Err_StatusMessage}}error{{end}}">
++					<label for="status_message">{{ctx.Locale.Tr "settings.status_message"}}</label>
++					<input id="status_message" name="status_message" placeholder="{{ctx.Locale.Tr "settings.status_message_placeholder"}}" value="{{.ProfileSettings.StatusMessage}}" maxlength="80">
++				</div>
++
+ 				<div class="divider"></div>
+ 				<!-- private block -->
+ 
+diff --git a/web_src/css/avatar.css b/web_src/css/avatar.css
+index 41711aaf66..f96764048b 100644
+--- a/web_src/css/avatar.css
++++ b/web_src/css/avatar.css
+@@ -4,6 +4,51 @@ img.ui.avatar {
+   aspect-ratio: 1;
+ }
+ 
++.user-avatar-presence {
++  position: relative;
++  display: inline-flex;
++  flex-shrink: 0;
++  line-height: 0;
++  vertical-align: middle;
++}
++
++.user-avatar-presence-dot {
++  position: absolute;
++  right: -2px;
++  bottom: -2px;
++  border-radius: 50%;
++  border: 1.5px solid var(--color-body);
++  pointer-events: none;
++  box-sizing: border-box;
++}
++
++.user-avatar-presence-sm > .user-avatar-presence-dot {
++  width: 8px;
++  height: 8px;
++}
++
++.user-avatar-presence-md > .user-avatar-presence-dot {
++  width: 11px;
++  height: 11px;
++  border-width: 2px;
++}
++
++.user-avatar-presence-dot.is-online {
++  background-color: var(--color-green);
++}
++
++.user-avatar-presence-dot.is-busy {
++  background-color: var(--color-red);
++}
++
++.user-avatar-presence-dot.is-away {
++  background-color: var(--color-yellow);
++}
++
++.user-avatar-presence-dot.is-offline {
++  background-color: var(--color-text-light-3);
++}
++
+ .avatar-stack-names {
+   display: inline-flex;
+   align-items: center;
+diff --git a/web_src/js/features/user-profile.test.ts b/web_src/js/features/user-profile.test.ts
+new file mode 100644
+index 0000000000..df409dc6dd
+--- /dev/null
++++ b/web_src/js/features/user-profile.test.ts
+@@ -0,0 +1,38 @@
++import {
++  formatProfileLocalTime,
++  formatTimeDifference,
++  formatUtcOffset,
++  getTimezoneOffsetMinutes,
++} from './user-profile.ts';
++
++const labels = {
++  sameTime: 'same time',
++  ahead: '%s ahead',
++  behind: '%s behind',
++};
++
++test('formatUtcOffset', () => {
++  expect(formatUtcOffset(0)).toBe('UTC +00:00');
++  expect(formatUtcOffset(-180)).toBe('UTC -03:00');
++  expect(formatUtcOffset(330)).toBe('UTC +05:30');
++});
++
++test('formatTimeDifference', () => {
++  expect(formatTimeDifference(0, labels)).toBe('same time');
++  expect(formatTimeDifference(120, labels)).toBe('2h ahead');
++  expect(formatTimeDifference(-180, labels)).toBe('3h behind');
++  expect(formatTimeDifference(330, labels)).toBe('5h 30m ahead');
++  expect(formatTimeDifference(-45, labels)).toBe('45m behind');
++});
++
++test('formatProfileLocalTime', () => {
++  const ref = new Date('2026-12-27T20:09:00Z');
++  expect(getTimezoneOffsetMinutes('America/Sao_Paulo', ref)).toBe(-180);
++  expect(getTimezoneOffsetMinutes('Invalid/Zone', ref)).toBeNull();
++
++  expect(formatProfileLocalTime('America/Sao_Paulo', ref, -180, labels)).toBe('17:09 (UTC -03:00) - same time');
++  expect(formatProfileLocalTime('Asia/Tokyo', ref, -180, labels)).toBe('05:09 (UTC +09:00) - 12h ahead');
++  expect(formatProfileLocalTime('America/Sao_Paulo', ref, 0, labels)).toBe('17:09 (UTC -03:00) - 3h behind');
++  expect(formatProfileLocalTime('Asia/Kolkata', ref, 0, labels)).toBe('01:39 (UTC +05:30) - 5h 30m ahead');
++  expect(formatProfileLocalTime('Invalid/Zone', ref, 0, labels)).toBeNull();
++});
+diff --git a/web_src/js/features/user-profile.ts b/web_src/js/features/user-profile.ts
+new file mode 100644
+index 0000000000..462c634928
+--- /dev/null
++++ b/web_src/js/features/user-profile.ts
+@@ -0,0 +1,118 @@
++import {registerGlobalInitFunc} from '../modules/observer.ts';
++
++export type TimeDiffLabels = {
++  sameTime: string;
++  ahead: string;
++  behind: string;
++};
++
++export function getTimezoneOffsetMinutes(timeZone: string, date: Date): number | null {
++  try {
++    const parts = new Intl.DateTimeFormat('en-US', {
++      timeZone,
++      year: 'numeric',
++      month: '2-digit',
++      day: '2-digit',
++      hour: '2-digit',
++      minute: '2-digit',
++      second: '2-digit',
++      hourCycle: 'h23',
++    }).formatToParts(date);
++    const map = new Map(parts.map((part) => [part.type, part.value]));
++    const asUTC = Date.UTC(
++      Number(map.get('year')),
++      Number(map.get('month')) - 1,
++      Number(map.get('day')),
++      Number(map.get('hour')),
++      Number(map.get('minute')),
++      Number(map.get('second')),
++    );
++    return Math.round((asUTC - date.getTime()) / 60000);
++  } catch {
++    return null;
++  }
++}
++
++export function formatUtcOffset(offsetMinutes: number): string {
++  const sign = offsetMinutes < 0 ? '-' : '+';
++  const abs = Math.abs(offsetMinutes);
++  const hours = String(Math.floor(abs / 60)).padStart(2, '0');
++  const minutes = String(abs % 60).padStart(2, '0');
++  return `UTC ${sign}${hours}:${minutes}`;
++}
++
++export function formatTimeDifference(diffMinutes: number, labels: TimeDiffLabels): string {
++  if (diffMinutes === 0) return labels.sameTime;
++  const abs = Math.abs(diffMinutes);
++  const hours = Math.floor(abs / 60);
++  const minutes = abs % 60;
++  let duration: string;
++  if (hours > 0 && minutes > 0) {
++    duration = `${hours}h ${minutes}m`;
++  } else if (hours > 0) {
++    duration = `${hours}h`;
++  } else {
++    duration = `${minutes}m`;
++  }
++  const template = diffMinutes > 0 ? labels.ahead : labels.behind;
++  return template.replace('%s', () => duration);
++}
++
++export function formatProfileLocalTime(
++  timeZone: string,
++  date: Date,
++  viewerOffsetMinutes: number,
++  labels: TimeDiffLabels,
++): string | null {
++  const targetOffsetMinutes = getTimezoneOffsetMinutes(timeZone, date);
++  if (targetOffsetMinutes === null) return null;
++
++  const localTime = new Intl.DateTimeFormat(undefined, {
++    timeZone,
++    hour: '2-digit',
++    minute: '2-digit',
++    hourCycle: 'h23',
++  }).format(date);
++  const utcOffset = formatUtcOffset(targetOffsetMinutes);
++  const diffText = formatTimeDifference(targetOffsetMinutes - viewerOffsetMinutes, labels);
++  return `${localTime} (${utcOffset}) - ${diffText}`;
++}
++
++export function getSupportedTimezones(): Array<string> {
++  if (typeof Intl.supportedValuesOf === 'function') {
++    try {
++      return Intl.supportedValuesOf('timeZone');
++    } catch {
++      // fall through to minimal fallback
++    }
++  }
++  return ['UTC'];
++}
++
++export function initUserProfile() {
++  registerGlobalInitFunc('initUserProfileLocalTime', (el: HTMLElement) => {
++    const timeZone = el.getAttribute('data-timezone')!;
++    const textEl = el.querySelector<HTMLElement>('.user-profile-local-time-text')!;
++    const labels: TimeDiffLabels = {
++      sameTime: el.getAttribute('data-text-same-time')!,
++      ahead: el.getAttribute('data-text-ahead')!,
++      behind: el.getAttribute('data-text-behind')!,
++    };
++
++    let timer: ReturnType<typeof setInterval>;
++    const update = () => {
++      if (!el.isConnected) {
++        clearInterval(timer);
++        return;
++      }
++      const now = new Date();
++      const formatted = formatProfileLocalTime(timeZone, now, -now.getTimezoneOffset(), labels);
++      if (formatted) {
++        textEl.textContent = formatted;
++      }
++    };
++
++    timer = setInterval(update, 30000);
++    update();
++  });
++}
+diff --git a/web_src/js/features/user-settings.ts b/web_src/js/features/user-settings.ts
+index 527cc08760..7cb2f56cda 100644
+--- a/web_src/js/features/user-settings.ts
++++ b/web_src/js/features/user-settings.ts
+@@ -1,5 +1,48 @@
+-import {toggleElem} from '../utils/dom.ts';
++import {createElementFromAttrs, toggleElem} from '../utils/dom.ts';
++import {initDropdown} from '../modules/dropdown.ts';
+ import {registerGlobalInitFunc} from '../modules/observer.ts';
++import {formatUtcOffset, getSupportedTimezones, getTimezoneOffsetMinutes} from './user-profile.ts';
++
++function initProfileTimezonePicker(elForm: HTMLFormElement) {
++  const dropdownEl = elForm.querySelector<HTMLElement>('#profile-timezone-dropdown');
++  if (!dropdownEl) return;
++
++  const menuEl = dropdownEl.querySelector<HTMLElement>('.menu')!;
++  const initialTimezone = dropdownEl.getAttribute('data-initial-timezone') ?? '';
++  const now = new Date();
++
++  const entries = getSupportedTimezones().map((tz) => {
++    const offset = getTimezoneOffsetMinutes(tz, now) ?? 0;
++    return {
++      tz,
++      offset,
++      label: `(${formatUtcOffset(offset)}) ${tz}`,
++    };
++  });
++  entries.sort((a, b) => a.offset - b.offset || a.tz.localeCompare(b.tz));
++
++  menuEl.replaceChildren(
++    ...entries.map((entry) => createElementFromAttrs('div', {class: 'item', 'data-value': entry.tz}, entry.label)),
++  );
++
++  const dropdown = initDropdown(dropdownEl);
++  dropdown.refreshItems();
++  if (initialTimezone) {
++    dropdown.setValue(initialTimezone);
++  }
++
++  const detectButton = elForm.querySelector<HTMLButtonElement>('#detect-timezone-button');
++  detectButton?.addEventListener('click', () => {
++    const browserTz = new Intl.DateTimeFormat().resolvedOptions().timeZone;
++    if (!browserTz) return;
++    if (entries.every((entry) => entry.tz !== browserTz)) {
++      const offset = getTimezoneOffsetMinutes(browserTz, new Date()) ?? 0;
++      menuEl.prepend(createElementFromAttrs('div', {class: 'item', 'data-value': browserTz}, `(${formatUtcOffset(offset)}) ${browserTz}`));
++      dropdown.refreshItems();
++    }
++    dropdown.pickValue(browserTz);
++  });
++}
+ 
+ export function initUserSettings() {
+   registerGlobalInitFunc('initUserSettingsForm', (elForm: HTMLFormElement) => {
+@@ -11,5 +54,6 @@ export function initUserSettings() {
+       toggleElem(prompt, showPrompt);
+       toggleElem(promptRedirect, showPrompt);
+     });
++    initProfileTimezonePicker(elForm);
+   });
+ }
+diff --git a/web_src/js/index.ts b/web_src/js/index.ts
+index 6dd2e10f79..4b90bc1066 100644
+--- a/web_src/js/index.ts
++++ b/web_src/js/index.ts
+@@ -27,6 +27,7 @@ import {initAdminCommon} from './features/admin/common.ts';
+ import {initRepoCodeView} from './features/repo-code.ts';
+ import {initSshKeyFormParser} from './features/sshkey-helper.ts';
+ import {initUserSettings} from './features/user-settings.ts';
++import {initUserProfile} from './features/user-profile.ts';
+ import {initRepoActivityTopAuthorsChart} from './features/repo-common.ts';
+ import {initRepoMigrationStatusChecker} from './features/repo-migrate.ts';
+ import {initRepoDiffView} from './features/repo-diff.ts';
+@@ -159,6 +160,7 @@ const initPerformanceTracer = callInitFunctions([
+   initUserAuthWebAuthn,
+   initUserAuthWebAuthnRegister,
+   initUserSettings,
++  initUserProfile,
+   initRepoDiffView,
+   initColorPickers,
+ 
+diff --git a/web_src/js/modules/worker.test.ts b/web_src/js/modules/worker.test.ts
+index e08641a4de..c665466dcf 100644
+--- a/web_src/js/modules/worker.test.ts
++++ b/web_src/js/modules/worker.test.ts
+@@ -18,6 +18,9 @@ class MockMessagePort {
+   deliver(msg: UserEventMessage) {
+     for (const cb of this.listeners['message'] || []) cb({data: {msgType: 'user-event', msgData: msg}});
+   }
++  deliverWorkerEvent(msg: Extract<WorkerInboundMessage, {msgType: 'worker-event'}>['msgData']) {
++    for (const cb of this.listeners['message'] || []) cb({data: {msgType: 'worker-event', msgData: msg}});
++  }
+ }
+ 
+ let lastWorker: MockSharedWorker;
+@@ -67,3 +70,12 @@ test('worker-connected flags the page and reaches its subscribers', {concurrent:
+   expect(connects).toBe(1);
+   expect(document.documentElement.getAttribute('data-user-events-connected')).toBe('true');
+ });
++
++test('replies pong to worker ping to confirm an open tab', {concurrent: false}, async () => {
++  const {onUserEvent} = await freshWorker();
++  onUserEvent('worker-connected', () => {});
++
++  lastWorker.port.deliverWorkerEvent({workerEvent: 'ping'});
++
++  expect(lastWorker.port.posted).toContainEqual({type: 'pong'});
++});
+diff --git a/web_src/js/modules/worker.ts b/web_src/js/modules/worker.ts
+index 9b57cab35c..dd3d42f88f 100644
+--- a/web_src/js/modules/worker.ts
++++ b/web_src/js/modules/worker.ts
+@@ -13,6 +13,37 @@ type Subscriber<T extends UserEventType = UserEventType> = (msg: EventOf<T>) =>
+ const subscribers = new Map<UserEventType, Set<Subscriber>>();
+ let fallbackSignalled = false;
+ let sharedWorker: SharedWorker | null = null;
++let directPresenceWs: WebSocket | null = null;
++
++function userEventsWsUrl(): string {
++  const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
++  return `${wsProtocol}//${window.location.host}${appSubUrl}/-/ws`;
++}
++
++// Keep a direct WebSocket open for presence when SharedWorker is unavailable (e.g. browsers without SharedWorker support).
++function startDirectPresenceSocket() {
++  if (directPresenceWs || !window.WebSocket) return;
++  let closed = false;
++  const connect = () => {
++    if (closed) return;
++    const ws = new WebSocket(userEventsWsUrl());
++    directPresenceWs = ws;
++    ws.addEventListener('close', (event: CloseEvent) => {
++      if (directPresenceWs === ws) directPresenceWs = null;
++      if (closed || event.code === 3000) return;
++      setTimeout(connect, 5000);
++    });
++    ws.addEventListener('error', () => {
++      ws.close();
++    });
++  };
++  window.addEventListener('pagehide', () => {
++    closed = true;
++    directPresenceWs?.close();
++    directPresenceWs = null;
++  });
++  connect();
++}
+ 
+ function dispatch(msg: UserEventMessage) {
+   if (msg.eventType === 'worker-connected') {
+@@ -26,6 +57,7 @@ function dispatch(msg: UserEventMessage) {
+ function signalFallback() {
+   if (fallbackSignalled) return;
+   fallbackSignalled = true;
++  startDirectPresenceSocket();
+   dispatch({eventType: 'worker-unavailable'});
+ }
+ 
+@@ -54,7 +86,9 @@ function init() {
+   };
+ 
+   const handleWorkerEvent = (msg: WorkerEventMessage) => {
+-    if (msg.workerEvent === 'error') {
++    if (msg.workerEvent === 'ping') {
++      postSharedWorkerControlMessage(sharedWorker!, {type: 'pong'});
++    } else if (msg.workerEvent === 'error') {
+       console.error('worker port event error', msg);
+     } else if (msg.workerEvent === 'close') {
+       postSharedWorkerControlMessage(sharedWorker!, {type: 'close'});
+@@ -94,10 +128,9 @@ function init() {
+   });
+ 
+   sharedWorker.port.start();
+-  const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+   postSharedWorkerControlMessage(sharedWorker, {
+     type: 'start',
+-    url: `${wsProtocol}//${window.location.host}${appSubUrl}/-/ws`,
++    url: userEventsWsUrl(),
+     showDebugLog: !window.config.runModeIsProd,
+   });
+   window.addEventListener('beforeunload', () => {
+diff --git a/web_src/js/types.ts b/web_src/js/types.ts
+index 60c4010c44..d1cf3004a7 100644
+--- a/web_src/js/types.ts
++++ b/web_src/js/types.ts
+@@ -110,7 +110,8 @@ export type UserEventType = UserEventMessage['eventType'];
+ 
+ export type WorkerEventMessage =
+   {workerEvent: 'error', message: string} |
+-  {workerEvent: 'close'};
++  {workerEvent: 'close'} |
++  {workerEvent: 'ping'};
+ 
+ export type WorkerInboundMessage =
+   {msgType: 'user-event', msgData: UserEventMessage} |
+@@ -120,4 +121,4 @@ export type SharedWorkerControlMessage = {
+   type: 'start',
+   url: string,
+   showDebugLog: boolean,
+-} | {type: 'close'} | {type: 'subscribe', eventType: string, params: Record<string, unknown>};
++} | {type: 'close'} | {type: 'pong'} | {type: 'subscribe', eventType: string, params: Record<string, unknown>};
+diff --git a/web_src/js/user-events.sharedworker.ts b/web_src/js/user-events.sharedworker.ts
+index 7ae496227d..cf2619ce61 100644
+--- a/web_src/js/user-events.sharedworker.ts
++++ b/web_src/js/user-events.sharedworker.ts
+@@ -176,6 +176,11 @@ class WsSource {
+     this.reconnectDelay = Math.min(this.reconnectDelay * 2, 60000);
+   }
+ 
++  sendPresencePing() {
++    if (this.ws?.readyState !== WebSocket.OPEN) return;
++    this.ws.send('presence-ping\n{}');
++  }
++
+   close() {
+     this.closed = true;
+     if (this.reconnectTimer !== null) {
+@@ -190,6 +195,43 @@ class WsSource {
+ const sourcesByUrl = new Map<string, Source>();
+ const sourcesByPort = new Map<MessagePort, Source>();
+ const wsSourcesByUrl = new Map<string, WsSource>();
++const lastPongByPort = new Map<MessagePort, number>();
++const lastPresencePingByUrl = new Map<string, number>();
++
++const tabPingIntervalMs = 15_000;
++const tabPongTimeoutMs = 45_000;
++const presencePingThrottleMs = 30_000;
++
++function deregisterPort(port: MessagePort) {
++  const source = sourcesByPort.get(port);
++  lastPongByPort.delete(port);
++  if (!source) return;
++
++  wsSourcesByUrl.get(source.url)?.unsubscribe(port);
++  const count = source.deregister(port);
++  sourcesByPort.delete(port);
++  if (count === 0) {
++    sourcesByUrl.delete(source.url);
++    lastPresencePingByUrl.delete(source.url);
++    const ws = wsSourcesByUrl.get(source.url);
++    if (ws) {
++      ws.close();
++      wsSourcesByUrl.delete(source.url);
++    }
++  }
++}
++
++setInterval(() => {
++  const now = Date.now();
++  for (const [port, lastPong] of lastPongByPort) {
++    if (now - lastPong > tabPongTimeoutMs) {
++      logDebug('pruning unresponsive tab port');
++      deregisterPort(port);
++      continue;
++    }
++    postWorkerEventMessage(port, {workerEvent: 'ping'});
++  }
++}, tabPingIntervalMs);
+ 
+ (self as unknown as SharedWorkerGlobalScope).addEventListener('connect', (e: MessageEvent) => {
+   for (const port of e.ports) {
+@@ -198,6 +240,7 @@ const wsSourcesByUrl = new Map<string, WsSource>();
+         logDebug('received control message start', event.data);
+         showDebugLog = event.data.showDebugLog;
+         const url = event.data.url;
++        lastPongByPort.set(port, Date.now());
+         let source = sourcesByUrl.get(url);
+         if (source) {
+           // we have a Source registered to this url
+@@ -220,16 +263,8 @@ const wsSourcesByUrl = new Map<string, WsSource>();
+ 
+           // How this has happened I don't understand...
+           // deregister from that source
+-          const count = source.deregister(port);
+-          // Clean-up
+-          if (count === 0) {
+-            sourcesByUrl.delete(source.url);
+-            const ws = wsSourcesByUrl.get(source.url);
+-            if (ws) {
+-              ws.close();
+-              wsSourcesByUrl.delete(source.url);
+-            }
+-          }
++          deregisterPort(port);
++          lastPongByPort.set(port, Date.now());
+         }
+         // Create a new Source and its WebSocket transport
+         source = new Source(url);
+@@ -237,25 +272,23 @@ const wsSourcesByUrl = new Map<string, WsSource>();
+         sourcesByUrl.set(url, source);
+         sourcesByPort.set(port, source);
+         wsSourcesByUrl.set(url, new WsSource(url, source));
++      } else if (event.data.type === 'pong') {
++        const now = Date.now();
++        lastPongByPort.set(port, now);
++        const source = sourcesByPort.get(port);
++        if (source) {
++          const lastPing = lastPresencePingByUrl.get(source.url) ?? 0;
++          if (now - lastPing >= presencePingThrottleMs) {
++            lastPresencePingByUrl.set(source.url, now);
++            wsSourcesByUrl.get(source.url)?.sendPresencePing();
++          }
++        }
+       } else if (event.data.type === 'subscribe') {
+         const source = sourcesByPort.get(port);
+         if (source) wsSourcesByUrl.get(source.url)!.subscribe(port, event.data.eventType, event.data.params);
+       } else if (event.data.type === 'close') {
+         logDebug('received control message close', event.data);
+-        const source = sourcesByPort.get(port);
+-        if (!source) return;
+-
+-        wsSourcesByUrl.get(source.url)!.unsubscribe(port);
+-        const count = source.deregister(port);
+-        sourcesByPort.delete(port);
+-        if (count === 0) {
+-          sourcesByUrl.delete(source.url);
+-          const ws = wsSourcesByUrl.get(source.url);
+-          if (ws) {
+-            ws.close();
+-            wsSourcesByUrl.delete(source.url);
+-          }
+-        }
++        deregisterPort(port);
+       } else {
+         // just send it back
+         console.error('received control message unknown', event.data);
+-- 
+2.98.0
+
